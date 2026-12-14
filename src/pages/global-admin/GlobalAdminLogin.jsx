@@ -1,16 +1,14 @@
 import { useState } from 'react'
-import { FiEye, FiEyeOff, FiMail, FiLock, FiKey } from 'react-icons/fi'
+import { FiEye, FiEyeOff, FiMail, FiLock } from 'react-icons/fi'
 import axios from '../../utils/apiClient'
 import toast from 'react-hot-toast'
 
 export default function GlobalAdminLogin({ onLogin }) {
   const [formData, setFormData] = useState({
-    email: 'admin@inboxguaranteed.com',
-    password: '',
-    resetCode: ''
+    email: '',
+    password: ''
   })
   const [showPassword, setShowPassword] = useState(false)
-  const [showResetCode, setShowResetCode] = useState(false)
   const [loading, setLoading] = useState(false)
 
   const handleChange = (e) => {
@@ -25,7 +23,10 @@ export default function GlobalAdminLogin({ onLogin }) {
     setLoading(true)
 
     try {
-      const response = await axios.post('/api/global-admin/login', formData)
+      const response = await axios.post('/api/global-admin/login', {
+        email: formData.email.trim(),
+        password: formData.password,
+      })
       
       if (response.data.token) {
         onLogin(response.data.token)
@@ -34,7 +35,11 @@ export default function GlobalAdminLogin({ onLogin }) {
         toast.success(response.data.message)
       }
     } catch (error) {
-      toast.error(error.response?.data?.message || 'Login failed')
+      const message = error.response?.data?.message
+        || (error.request
+          ? 'Unable to reach the server. Check the backend connection and try again.'
+          : error.message || 'Login failed')
+      toast.error(message)
     } finally {
       setLoading(false)
     }
@@ -67,7 +72,7 @@ export default function GlobalAdminLogin({ onLogin }) {
               value={formData.email}
               onChange={handleChange}
               className="input-field pl-10"
-              placeholder="admin@inboxguaranteed.com"
+              placeholder="Enter the configured admin email"
             />
           </div>
         </div>
@@ -103,41 +108,6 @@ export default function GlobalAdminLogin({ onLogin }) {
             </button>
           </div>
         </div>
-
-        <div className="flex items-center justify-between">
-          {/* <button
-            type="button"
-            onClick={() => setShowResetCode(!showResetCode)}
-            className="text-sm text-primary-600 hover:text-primary-500"
-          >
-            Forgot password? Use reset code
-          </button> */}
-        </div>
-
-        {showResetCode && (
-          <div>
-            <label htmlFor="resetCode" className="block text-sm font-medium text-gray-700 mb-2">
-              Reset Code
-            </label>
-            <div className="relative">
-              <div className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none">
-                <FiKey className="h-5 w-5 text-gray-400" />
-              </div>
-              <input
-                id="resetCode"
-                name="resetCode"
-                type="text"
-                value={formData.resetCode}
-                onChange={handleChange}
-                className="input-field pl-10"
-                placeholder="Enter reset code (3237)"
-              />
-            </div>
-            <p className="text-xs text-gray-500 mt-1">
-              Use code 3237 to reset your password
-            </p>
-          </div>
-        )}
 
         <button
           type="submit"
