@@ -29,7 +29,7 @@ export default function GlobalAdminDashboard() {
   const fetchUsers = async () => {
     try {
       setLoading(true)
-      const response = await axios.get('/global-admin/users')
+      const response = await axios.get('/api/global-admin/users')
       setUsers(response.data.users || [])
     } catch (error) {
       console.error('Error fetching users:', error)
@@ -49,7 +49,7 @@ export default function GlobalAdminDashboard() {
 
     try {
       setLoading(true)
-      const response = await axios.post('/global-admin/create-user', {
+      const response = await axios.post('/api/global-admin/create-user', {
         firstName: createUserForm.firstName.trim(),
         lastName: createUserForm.lastName.trim()
       })
@@ -71,7 +71,7 @@ export default function GlobalAdminDashboard() {
     try {
       setToggling(prev => ({ ...prev, [userId]: true }))
 
-      const response = await axios.put(`/global-admin/users/${userId}/toggle`)
+      const response = await axios.put(`/api/global-admin/users/${userId}/toggle`)
           u._id === userId 
             ? { ...u, isActive: !u.isActive }
             : u
@@ -90,7 +90,7 @@ export default function GlobalAdminDashboard() {
   const handleToggleNotepad = async (userId, enabled) => {
     try {
       setToggling(prev => ({ ...prev, [userId]: true }))
-      await axios.put(`/global-admin/users/${userId}/notepad`, { enabled })
+      await axios.put(`/api/global-admin/users/${userId}/notepad`, { enabled })
       setUsers(users.map(u => 
         u._id === userId 
           ? { ...u, adminConfig: { ...u.adminConfig, notepadEnabled: enabled } } 

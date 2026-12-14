@@ -30,10 +30,11 @@ axios.interceptors.request.use((config) => {
   const normalizedUrl = typeof url === 'string' ? url.trim() : '';
 
   const baseHasApiPrefix = typeof baseURL === 'string' && /\/api\/?$/.test(baseURL);
-  const routeMatches = apiPrefixPaths.some((prefix) => normalizedUrl.startsWith(`/${prefix}/`));
+  const routePath = normalizedUrl.replace(/^\/api\//, '').replace(/^\/+/, '');
+  const routeMatches = apiPrefixPaths.some((prefix) => routePath.startsWith(`${prefix}/`));
 
   if (baseHasApiPrefix && routeMatches) {
-    config.url = normalizedUrl.replace(/^\/+/, '');
+    config.url = routePath;
   }
 
   return config;

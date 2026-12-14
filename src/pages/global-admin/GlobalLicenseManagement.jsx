@@ -13,8 +13,8 @@ export default function GlobalLicenseManagement() {
 
   const load = useCallback(async () => {
     const [licenseResponse, userResponse] = await Promise.all([
-      axios.get('/global-admin/global-licenses'),
-      axios.get('/global-admin/users'),
+      axios.get('/api/global-admin/global-licenses'),
+      axios.get('/api/global-admin/users'),
     ]);
     setLicenses(licenseResponse.data.licenses || []);
     setUsers((userResponse.data.users || []).filter((user) => user.isActive));
@@ -33,7 +33,7 @@ export default function GlobalLicenseManagement() {
     setNotice('');
     setGeneratedKey('');
     try {
-      const response = await axios.post('/global-admin/global-licenses', { assignedTo });
+      const response = await axios.post('/api/global-admin/global-licenses', { assignedTo });
       setGeneratedKey(response.data.key);
       setNotice('Global License generated. Activate it before the assigned user can redeem it. Copy the full key now; it will only be shown once.');
       setAssignedTo('');
@@ -60,16 +60,16 @@ export default function GlobalLicenseManagement() {
 
     try {
       if (action === 'delete') {
-        await axios.delete(`/global-admin/global-licenses/${license._id}`);
+        await axios.delete(`/api/global-admin/global-licenses/${license._id}`);
       } else if (action === 'assign') {
         const selectedUser = assignmentDrafts[license._id] || license.assignedTo?._id;
         if (!selectedUser) {
           setError('Select a registered user before assigning this Global License.');
           return;
         }
-        await axios.put(`/global-admin/global-licenses/${license._id}/assign`, { assignedTo: selectedUser });
+        await axios.put(`/api/global-admin/global-licenses/${license._id}/assign`, { assignedTo: selectedUser });
       } else {
-        const response = await axios.put(`/global-admin/global-licenses/${license._id}/${action}`);
+        const response = await axios.put(`/api/global-admin/global-licenses/${license._id}/${action}`);
         if (action === 'regenerate') {
           setGeneratedKey(response.data.key);
           setNotice('The old key has been invalidated. Copy the new key now; it will only be shown once.');

@@ -14,8 +14,8 @@ export default function SorterLicenseManagement() {
 
   const load = useCallback(async () => {
     const [licenseResponse, userResponse] = await Promise.all([
-      axios.get('/global-admin/sorter-licenses'),
-      axios.get('/global-admin/users'),
+      axios.get('/api/global-admin/sorter-licenses'),
+      axios.get('/api/global-admin/users'),
     ]);
     setLicenses(licenseResponse.data.licenses || []);
     setUsers((userResponse.data.users || []).filter((user) => user.isActive));
@@ -32,7 +32,7 @@ export default function SorterLicenseManagement() {
     setNotice('');
     setGeneratedKey('');
     try {
-      const response = await axios.post('/global-admin/sorter-licenses', {
+      const response = await axios.post('/api/global-admin/sorter-licenses', {
         product,
         assignedTo,
       });
@@ -53,16 +53,16 @@ export default function SorterLicenseManagement() {
     try {
       if (action === 'delete') {
         if (!window.confirm('Soft-delete and revoke this product license?')) return;
-        await axios.delete(`/global-admin/sorter-licenses/${license._id}`);
+        await axios.delete(`/api/global-admin/sorter-licenses/${license._id}`);
       } else if (action === 'assign') {
         const selectedUser = assignmentDrafts[license._id] || license.assignedTo?._id;
         if (!selectedUser) {
           setError('Select a registered user before assigning this license.');
           return;
         }
-        await axios.put(`/global-admin/sorter-licenses/${license._id}/assign`, { assignedTo: selectedUser });
+        await axios.put(`/api/global-admin/sorter-licenses/${license._id}/assign`, { assignedTo: selectedUser });
       } else {
-        await axios.put(`/global-admin/sorter-licenses/${license._id}/${action}`);
+        await axios.put(`/api/global-admin/sorter-licenses/${license._id}/${action}`);
       }
       await load();
       setNotice(action === 'assign' ? 'License assigned successfully.' : `License ${action} completed.`);

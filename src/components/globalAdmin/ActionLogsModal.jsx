@@ -19,7 +19,7 @@ export default function ActionLogsModal({ isOpen, onClose }) {
   const fetchLogs = async () => {
     try {
       setLoading(true)
-      const response = await axios.get('/global-admin/action-logs', {
+      const response = await axios.get('/api/global-admin/action-logs', {
         params: {
           actionType: filterType !== 'all' ? filterType : undefined,
           page,
@@ -38,7 +38,7 @@ export default function ActionLogsModal({ isOpen, onClose }) {
 
   const handleExport = async () => {
     try {
-      const response = await axios.get('/global-admin/action-logs/export', {
+      const response = await axios.get('/api/global-admin/action-logs/export', {
         responseType: 'blob'
       })
       const url = window.URL.createObjectURL(new Blob([response.data]))

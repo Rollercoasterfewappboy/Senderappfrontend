@@ -20,7 +20,7 @@ describe('SorterLicenseManagement', () => {
     vi.stubGlobal('React', React);
     vi.clearAllMocks();
     axios.get.mockImplementation((path) => Promise.resolve({
-      data: path === '/global-admin/users'
+      data: path === '/api/global-admin/users'
         ? { users: [{ _id: 'user-id', email: 'user@example.test', firstName: 'Test', lastName: 'User', isActive: true }] }
         : { licenses: [] },
     }));
@@ -39,7 +39,7 @@ describe('SorterLicenseManagement', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Generate Lifetime License' }));
 
     await waitFor(() => {
-      expect(axios.post).toHaveBeenCalledWith('/global-admin/sorter-licenses', {
+      expect(axios.post).toHaveBeenCalledWith('/api/global-admin/sorter-licenses', {
         product: 'SENDER_LICENSE',
         assignedTo: 'user-id',
       });

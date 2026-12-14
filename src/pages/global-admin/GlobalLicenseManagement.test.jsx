@@ -20,7 +20,7 @@ describe('GlobalLicenseManagement', () => {
     vi.stubGlobal('React', React);
     vi.clearAllMocks();
     axios.get.mockImplementation((path) => Promise.resolve({
-      data: path === '/global-admin/users'
+      data: path === '/api/global-admin/users'
         ? { users: [{ _id: 'user-id', email: 'user@example.test', firstName: 'Test', lastName: 'User', isActive: true }] }
         : { licenses: [] },
     }));
@@ -36,7 +36,7 @@ describe('GlobalLicenseManagement', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Generate Global License' }));
 
     await waitFor(() => {
-      expect(axios.post).toHaveBeenCalledWith('/global-admin/global-licenses', { assignedTo: 'user-id' });
+      expect(axios.post).toHaveBeenCalledWith('/api/global-admin/global-licenses', { assignedTo: 'user-id' });
     });
     expect(await screen.findByText('IGLOBAL-TEST-KEY')).toBeTruthy();
   });

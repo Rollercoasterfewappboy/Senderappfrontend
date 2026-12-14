@@ -20,7 +20,7 @@ export default function PublishingLimitsModal({ isOpen, onClose }) {
   const fetchUsers = async () => {
     try {
       setLoading(true)
-      const response = await axios.get('/global-admin/limits')
+      const response = await axios.get('/api/global-admin/limits')
       setUsers(response.data.users || [])
     } catch (error) {
       console.error('Error fetching users:', error)
@@ -43,7 +43,7 @@ export default function PublishingLimitsModal({ isOpen, onClose }) {
 
     setSavingUserId(userId)
     try {
-      await axios.put(`/global-admin/limits/${userId}`, {
+      await axios.put(`/api/global-admin/limits/${userId}`, {
         maxPublishedWebsites: parseInt(editingLimit)
       })
       toast.success('Publishing limit updated successfully')

@@ -26,7 +26,7 @@ export default function GlobalAdminDashboard() {
   const fetchUsers = async () => {
     setLoading(true)
     try {
-      const response = await axios.get('/global-admin/users')
+      const response = await axios.get('/api/global-admin/users')
       setUsers(response.data.users || [])
     } catch (error) {
       toast.error('Error loading users')
@@ -45,7 +45,7 @@ export default function GlobalAdminDashboard() {
     }
 
     try {
-      const response = await axios.post('/global-admin/create-user', {
+      const response = await axios.post('/api/global-admin/create-user', {
         firstName: createUserData.firstName.trim(),
         lastName: createUserData.lastName.trim()
       })
@@ -77,7 +77,7 @@ export default function GlobalAdminDashboard() {
 
   const handleDisableUser = async (userId) => {
     try {
-      await axios.put(`/global-admin/users/${userId}/disable`)
+      await axios.put(`/api/global-admin/users/${userId}/disable`)
       toast.success('User disabled successfully')
       fetchUsers()
     } catch (error) {
@@ -88,7 +88,7 @@ export default function GlobalAdminDashboard() {
 
   const handleEnableUser = async (userId) => {
     try {
-      await axios.put(`/global-admin/users/${userId}/enable`)
+      await axios.put(`/api/global-admin/users/${userId}/enable`)
       toast.success('User enabled successfully')
       fetchUsers()
     } catch (error) {
@@ -99,7 +99,7 @@ export default function GlobalAdminDashboard() {
 
   const handleToggleNotepad = async (userId, enabled) => {
     try {
-      await axios.put(`/global-admin/users/${userId}/notepad`, { enabled })
+      await axios.put(`/api/global-admin/users/${userId}/notepad`, { enabled })
       toast.success(`Notepad ${enabled ? 'enabled' : 'disabled'} for user`)
       fetchUsers()
     } catch (error) {
@@ -111,7 +111,7 @@ export default function GlobalAdminDashboard() {
   const handleDeleteUser = async (userId) => {
     if (!confirm('Permanently delete this user and all associated data? This action cannot be undone.')) return
     try {
-      await axios.delete(`/global-admin/users/${userId}`)
+      await axios.delete(`/api/global-admin/users/${userId}`)
       toast.success('User permanently deleted')
       fetchUsers()
     } catch (error) {
@@ -139,7 +139,7 @@ export default function GlobalAdminDashboard() {
     setAddingIp(prev => ({ ...prev, [userId]: true }))
 
     try {
-      await axios.post(`/global-admin/users/${userId}/authorized-ips`, { ip })
+      await axios.post(`/api/global-admin/users/${userId}/authorized-ips`, { ip })
       toast.success('IP address added')
       setIpInputs((prev) => ({ ...prev, [userId]: '' }))
       fetchUsers()
@@ -154,7 +154,7 @@ export default function GlobalAdminDashboard() {
 
   const handleRemoveAuthorizedIp = async (userId, ip) => {
     try {
-      await axios.delete(`/global-admin/users/${userId}/authorized-ips/${encodeURIComponent(ip)}`)
+      await axios.delete(`/api/global-admin/users/${userId}/authorized-ips/${encodeURIComponent(ip)}`)
       toast.success('IP address removed')
       fetchUsers()
     } catch (error) {

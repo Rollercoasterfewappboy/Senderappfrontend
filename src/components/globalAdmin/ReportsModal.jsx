@@ -22,7 +22,7 @@ export default function ReportsModal({ isOpen, website, onClose }) {
   const fetchReports = async () => {
     try {
       setLoading(true)
-      const response = await axios.get(`/global-admin/websites/${website._id}/reports`, {
+      const response = await axios.get(`/api/global-admin/websites/${website._id}/reports`, {
         params: { status: filterStatus }
       })
       setReports(response.data.reports || [])
@@ -48,7 +48,7 @@ export default function ReportsModal({ isOpen, website, onClose }) {
       const reportIdentifier = selectedReport.reportId || selectedReport._id
       console.log('[ReportsModal] Taking action on report:', { reportId: selectedReport.reportId, _id: selectedReport._id, using: reportIdentifier, actionType, reason: actionReason })
       
-      const response = await axios.put(`/global-admin/websites/reports/${reportIdentifier}/resolve`, {
+      const response = await axios.put(`/api/global-admin/websites/reports/${reportIdentifier}/resolve`, {
         actionType,
         reason: actionReason
       })
@@ -75,7 +75,7 @@ export default function ReportsModal({ isOpen, website, onClose }) {
       const reportIdentifier = report.reportId || report._id
       console.log('[ReportsModal] Dismissing report:', { reportId: report.reportId, _id: report._id, using: reportIdentifier })
       
-      await axios.put(`/global-admin/websites/reports/${reportIdentifier}/dismiss`)
+      await axios.put(`/api/global-admin/websites/reports/${reportIdentifier}/dismiss`)
       toast.success('Report dismissed')
       fetchReports()
     } catch (error) {
