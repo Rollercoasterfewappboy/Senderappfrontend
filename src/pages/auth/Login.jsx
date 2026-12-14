@@ -2,7 +2,7 @@ import { useState } from 'react'
 import {
   FiEye, FiEyeOff, FiMail, FiLock, FiSearch
 } from 'react-icons/fi'
-import axios from 'axios'
+import axios from '../../utils/apiClient'
 import toast from 'react-hot-toast'
 
 export default function Login({ onLogin }) {
@@ -22,8 +22,17 @@ export default function Login({ onLogin }) {
     e.preventDefault()
     setLoading(true)
 
+    const email = formData.email.trim().toLowerCase()
+    const password = formData.password
+
+    if (!email || !password) {
+      toast.error('Please enter both email and password')
+      setLoading(false)
+      return
+    }
+
     try {
-      const response = await axios.post('/auth/login', formData)
+      const response = await axios.post('/api/auth/login', { email, password })
       const { user, token } = response.data
 
       if (!user.isEmailConfirmed) {
@@ -51,7 +60,7 @@ export default function Login({ onLogin }) {
     setSearching(true)
 
     try {
-      const response = await axios.get(`/auth/search?q=${encodeURIComponent(query)}`)
+      const response = await axios.get(`/api/auth/search?q=${encodeURIComponent(query)}`)
       setSearchResults(response.data.users || [])
     } catch (error) {
       console.error('Search error:', error)

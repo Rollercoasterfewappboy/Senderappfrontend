@@ -1,6 +1,6 @@
 import { useState, useEffect } from 'react'
 import { UserPlus, Users, Toggle2, Copy, Eye, EyeOff } from 'lucide-react'
-import axios from 'axios'
+import axios from '../../utils/apiClient'
 import toast from 'react-hot-toast'
 
 export default function GlobalAdminDashboard() {
@@ -71,11 +71,7 @@ export default function GlobalAdminDashboard() {
     try {
       setToggling(prev => ({ ...prev, [userId]: true }))
 
-      const response = await axios.put(`/global-admin/toggle-user-status/${userId}`)
-
-      if (response.data.success) {
-        // Update local state
-        setUsers(users.map(u => 
+      const response = await axios.put(`/global-admin/users/${userId}/toggle`)
           u._id === userId 
             ? { ...u, isActive: !u.isActive }
             : u

@@ -1,4 +1,4 @@
-import axios from 'axios'
+import axios from '../utils/apiClient'
 
 // Fetch live standings (existing endpoint)
 export async function getStandings(websiteId) {

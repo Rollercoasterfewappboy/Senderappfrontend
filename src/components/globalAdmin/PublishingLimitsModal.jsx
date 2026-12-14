@@ -1,6 +1,6 @@
 import { useState, useEffect } from 'react'
 import { FiX, FiLoader, FiEdit2, FiSave, FiCheck } from 'react-icons/fi'
-import axios from 'axios'
+import axios from '../../utils/apiClient'
 import toast from 'react-hot-toast'
 
 export default function PublishingLimitsModal({ isOpen, onClose }) {

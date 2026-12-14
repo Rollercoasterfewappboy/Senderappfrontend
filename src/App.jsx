@@ -3,13 +3,18 @@ import SmsDashboard from './pages/user/SmsDashboard';
 
 import { Routes, Route, Navigate, useLocation } from 'react-router-dom'
 import { useState, useEffect } from 'react'
-import axios from 'axios'
+import axios from './utils/apiClient'
 import AuthLayout from './components/layouts/AuthLayout'
 import DashboardLayout from './components/layouts/DashboardLayout'
 import GlobalAdminLayout from './components/layouts/GlobalAdminLayout'
 import Login from './pages/auth/Login'
 import EmailConfirm from './pages/auth/EmailConfirm'
 import Dashboard from './pages/user/Dashboard'
+import SendingIpSettings from './pages/user/SendingIpSettings'
+import EmailSorterDashboard from './pages/user/EmailSorterDashboard'
+import EmailVerifierDashboard from './pages/user/EmailVerifierDashboard'
+import ProfileLicenses from './pages/user/ProfileLicenses'
+import SenderLicenseGate from './components/common/SenderLicenseGate'
 // Profile & Items removed
 // AddItem removed
 // Tickets & EscrowTickets removed
@@ -23,10 +28,17 @@ import LoadingSpinner from './components/common/LoadingSpinner'
 import toast from 'react-hot-toast'
 import AdBanner from './components/common/AdBanner'
 
-// Axios base config (hosted backend)
-axios.defaults.baseURL = 'https://senderappbackend.onrender.com/api'
-axios.defaults.timeout = 30000
-axios.defaults.withCredentials = false
+// Electron configuration
+import { getAxiosConfig } from './utils/electronConfig'
+
+// Configure axios for Electron or web environment
+const axiosConfig = getAxiosConfig()
+axios.defaults.timeout = axiosConfig.timeout
+axios.defaults.withCredentials = axiosConfig.withCredentials
+
+if (!axios.defaults.baseURL) {
+  axios.defaults.baseURL = axiosConfig.baseURL || ''
+}
 
 // Handle expired tokens globally
 axios.interceptors.response.use(
@@ -64,9 +76,9 @@ function App() {
 
   const initializeApp = async () => {
     try {
-      checkAuthStatus()
+      await checkAuthStatus()
     } catch (error) {
-      console.error('Failed to initialize app:', error)
+      console.error('[App] Failed to initialize app:', error)
       setLoading(false)
     }
   }
@@ -78,22 +90,37 @@ function App() {
 
       if (globalAdminToken) {
         axios.defaults.headers.common['Authorization'] = `Bearer ${globalAdminToken}`
-        await axios.get('/global-admin/profile')
-        setIsGlobalAdmin(true)
+        try {
+          await axios.get('/api/global-admin/profile')
+          setIsGlobalAdmin(true)
+        } catch (err) {
+          console.warn('[App] Global admin profile check failed:', err.message)
+          localStorage.removeItem('globalAdminToken')
+          delete axios.defaults.headers.common['Authorization']
+        }
       } else if (userToken) {
         axios.defaults.headers.common['Authorization'] = `Bearer ${userToken}`
-        const response = await axios.get('/auth/profile')
-        setUser(response.data.user)
+        try {
+          const response = await axios.get('/api/auth/profile')
+          setUser(response.data.user)
+        } catch (err) {
+          console.warn('[App] User profile check failed:', err.message)
+          localStorage.removeItem('token')
+          delete axios.defaults.headers.common['Authorization']
+          setUser(null)
+        }
       } else {
         localStorage.clear()
       }
     } catch (error) {
+      console.error('[App] Auth check error:', error.message)
       localStorage.clear()
       delete axios.defaults.headers.common['Authorization']
       setUser(null)
       setIsGlobalAdmin(false)
     } finally {
       setLoading(false)
+      console.log('[App] Loading complete')
     }
   }
 
@@ -196,7 +223,7 @@ function App() {
                           element={
                             <ProtectedRoute user={user}>
                               <DashboardLayout user={user} onLogout={logout}>
-                                <EmailDashboard />
+                                <SenderLicenseGate><EmailDashboard /></SenderLicenseGate>
                                 {!shouldHideAd && <AdBanner />}
                               </DashboardLayout>
                             </ProtectedRoute>
@@ -207,7 +234,39 @@ function App() {
                           element={
                             <ProtectedRoute user={user}>
                               <DashboardLayout user={user} onLogout={logout}>
-                                <SmsDashboard />
+                                <SenderLicenseGate><SmsDashboard /></SenderLicenseGate>
+                                {!shouldHideAd && <AdBanner />}
+                              </DashboardLayout>
+                            </ProtectedRoute>
+                          }
+                        />
+                        <Route
+                          path="/settings/sending-ip"
+                          element={
+                            <ProtectedRoute user={user}>
+                              <DashboardLayout user={user} onLogout={logout}>
+                                <SendingIpSettings />
+                              </DashboardLayout>
+                            </ProtectedRoute>
+                          }
+                        />
+                        <Route
+                          path="/email-sorter"
+                          element={
+                            <ProtectedRoute user={user}>
+                              <DashboardLayout user={user} onLogout={logout}>
+                                <EmailSorterDashboard />
+                                {!shouldHideAd && <AdBanner />}
+                              </DashboardLayout>
+                            </ProtectedRoute>
+                          }
+                        />
+                        <Route
+                          path="/email-verifier"
+                          element={
+                            <ProtectedRoute user={user}>
+                              <DashboardLayout user={user} onLogout={logout}>
+                                <EmailVerifierDashboard />
                                 {!shouldHideAd && <AdBanner />}
                               </DashboardLayout>
                             </ProtectedRoute>
@@ -219,6 +278,17 @@ function App() {
                 <ProtectedRoute user={user}>
                   <DashboardLayout user={user} onLogout={logout}>
                     <Dashboard />
+                    {!shouldHideAd && <AdBanner />}
+                  </DashboardLayout>
+                </ProtectedRoute>
+              }
+            />
+            <Route
+              path="/profile/licenses"
+              element={
+                <ProtectedRoute user={user}>
+                  <DashboardLayout user={user} onLogout={logout}>
+                    <ProfileLicenses />
                     {!shouldHideAd && <AdBanner />}
                   </DashboardLayout>
                 </ProtectedRoute>
@@ -295,7 +365,6 @@ export default App
 // import toast from 'react-hot-toast'
 
 // // Axios base config
-// axios.defaults.baseURL = 'https://marketbooksolutionbackendmain.onrender.com/api'
 
 // // Handle expired tokens globally
 // axios.interceptors.response.use(

@@ -1,0 +1,5 @@
+{
+  "name": "InboxGuaranteed",
+  "description": "Electron packaged InboxGuaranteed sender app.",
+  "version": "1.0.0"
+}

@@ -1,7 +1,7 @@
 import { useState, useEffect } from 'react'
 import { useParams, useNavigate, Link } from 'react-router-dom'
 import { FiLock, FiEye, FiEyeOff, FiCheckCircle, FiXCircle } from 'react-icons/fi'
-import axios from 'axios'
+import axios from '../../utils/apiClient'
 import toast from 'react-hot-toast'
 
 export default function ResetPassword() {
@@ -39,7 +39,7 @@ export default function ResetPassword() {
     setLoading(true)
 
     try {
-      await axios.post(`/auth/reset-password/${token}`, {
+      await axios.post(`/api/auth/reset-password/${token}`, {
         password: formData.password
       })
       

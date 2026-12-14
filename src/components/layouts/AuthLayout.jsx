@@ -1,6 +1,6 @@
 import { useState, useEffect } from 'react'
 import { Link } from 'react-router-dom'
-import axios from 'axios'
+import axios from '../../utils/apiClient'
 import {
   FiMail,
   FiPhone,
@@ -60,7 +60,7 @@ export default function AuthLayout({ children }) {
       {/* New Landing Layout - modern, minimal, no footer on landing pages */}
       <main className="min-h-[calc(100vh-64px)] flex flex-col lg:flex-row items-stretch">
         <section className="lg:flex-1 relative overflow-hidden bg-gradient-to-br from-black via-gray-900 to-gray-800 text-white p-8 sm:p-12 flex flex-col justify-center">
-          <div className="max-w-3xl">
+          <div className="relative z-10 max-w-3xl">
             <div className="mb-6">
               <h2 className="text-3xl sm:text-4xl lg:text-5xl font-extrabold leading-tight">InboxGuaranteed</h2>
               <p className="mt-4 text-base sm:text-lg text-gray-300 max-w-2xl">Reliable, high-performance, and secure email and SMS delivery built for teams and businesses. Create rich, responsive HTML emails, personalize messages at scale, and seamlessly integrate with your preferred delivery provider for maximum flexibility and control.</p>
@@ -87,11 +87,35 @@ export default function AuthLayout({ children }) {
                 <h4 className="font-semibold">Analytics</h4>
                 <p className="text-sm text-gray-300 mt-2">Delivery logs and status for auditing and troubleshooting.</p>
               </div>
+              <div className="bg-white/10 p-5 rounded-xl">
+                <h4 className="font-semibold">Email Sorter Pro</h4>
+                <p className="text-sm text-gray-300 mt-2">Sort and organize email lists with clear, downloadable results.</p>
+              </div>
+              <div className="bg-white/10 p-5 rounded-xl">
+                <h4 className="font-semibold">Advanced Email Verifier</h4>
+                <p className="text-sm text-gray-300 mt-2">Review email lists with detailed domain and mailbox verification signals.</p>
+              </div>
+            </div>
+
+            <div className="mt-5 rounded-lg border border-white/10 bg-white/5 px-4 py-3 text-sm text-gray-300">
+              <p>
+                <span className="font-semibold text-white">Licenses & Windows desktop app:</span>{' '}
+                Contact the Global Admin on{' '}
+                <a
+                  href="https://t.me/Inboxgauranteed"
+                  target="_blank"
+                  rel="noreferrer"
+                  className="font-medium text-white underline underline-offset-2 hover:text-blue-200"
+                >
+                  Telegram @Inboxgauranteed
+                </a>{' '}
+                for individual feature licenses, a Global License that unlocks all features, or the latest InboxGuaranteed Windows release and installer.
+              </p>
             </div>
           </div>
 
           {/* Decorative SVG */}
-          <svg className="hidden md:block absolute right-0 bottom-0 opacity-40 w-1/2 max-w-xs md:max-w-md lg:max-w-lg" viewBox="0 0 600 200" fill="none" xmlns="http://www.w3.org/2000/svg">
+          <svg className="pointer-events-none hidden md:block absolute right-0 bottom-0 opacity-40 w-1/2 max-w-xs md:max-w-md lg:max-w-lg" viewBox="0 0 600 200" fill="none" xmlns="http://www.w3.org/2000/svg">
             <defs>
               <linearGradient id="g" x1="0" x2="1">
                 <stop offset="0" stopColor="#ffffff" stopOpacity="0.06" />

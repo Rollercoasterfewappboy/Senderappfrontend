@@ -1,7 +1,7 @@
 import { useState, useEffect } from 'react'
 import { useParams, Link } from 'react-router-dom'
 import { FiCheckCircle, FiXCircle } from 'react-icons/fi'
-import axios from 'axios'
+import axios from '../../utils/apiClient'
 import LoadingSpinner from '../../components/common/LoadingSpinner'
 
 export default function EmailConfirm() {
@@ -15,7 +15,7 @@ export default function EmailConfirm() {
 
   const confirmEmail = async () => {
     try {
-      const response = await axios.post(`/auth/confirm-email/${token}`)
+      const response = await axios.post(`/api/auth/confirm-email/${token}`)
       setStatus('success')
       setMessage(response.data.message)
     } catch (error) {

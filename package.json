@@ -5,18 +5,33 @@
   "author": "Your Name",
   "private": true,
   "type": "module",
-  
+  "main": "electron/main.cjs",
   "homepage": "./",
   "scripts": {
     "dev": "vite",
+    "dev:electron": "cross-env NODE_ENV=development concurrently \"npm run dev\" \"wait-on http://127.0.0.1:5173 && electron . --disable-gpu --disable-software-rasterizer --sandbox=false\"",
     "dev:services": "concurrently \"cd ../senderbackend && npm start\" \"npm run dev\"",
+    "dev:app": "cross-env NODE_ENV=development electron . --disable-gpu --disable-software-rasterizer --sandbox=false",
+    "dev:full": "concurrently \"npm run dev\" \"wait-on http://127.0.0.1:5173 && npm run dev:app\"",
     "client": "vite",
     "server": "cd ../senderbackend && node server.cjs",
-    "build": "vite build",
+    "create-icons": "node scripts/createIcon.cjs",
+    "build": "npm run create-icons && vite build",
     "preview": "vite preview",
+    "preview:dist": "vite preview --port 5500 --host 127.0.0.1",
     "lint": "eslint .",
     "test": "vitest",
-    "test:watch": "vitest --watch"
+    "test:watch": "vitest --watch",
+    "electron": "cross-env NODE_ENV=production npm run build && electron . --disable-gpu --disable-software-rasterizer --sandbox=false",
+    "electron-dev": "concurrently \"npm run build\" \"wait-on dist/index.html && electron . --disable-gpu --disable-software-rasterizer --sandbox=false\"",
+    "clean-release": "node -e \"const fs=require('fs'); const path=require('path'); const release=path.join(process.cwd(),'release'); if(fs.existsSync(release)){ fs.rmSync(release,{recursive:true, force:true}); }\"",
+    "electron-build": "npm run build && node scripts/buildWindows.cjs nsis",
+    "electron-build-all": "npm run build && npm run clean-release && electron-builder --win --mac --linux",
+    "electron-build-win": "npm run build && node scripts/buildWindows.cjs nsis",
+    "electron-build-win-portable": "npm run build && node scripts/buildWindows.cjs portable",
+    "electron-build-mac": "npm run build && npm run clean-release && electron-builder --mac --publish=never",
+    "electron-build-linux": "npm run build && npm run clean-release && electron-builder --linux --publish=never",
+    "electron-build-linux-appimage": "npm run build && npm run clean-release && electron-builder --linux AppImage --publish=never"
   },
   "dependencies": {
     "axios": "^1.10.0",
@@ -45,17 +60,76 @@
     "autoprefixer": "^10.4.16",
     "concurrently": "^8.2.2",
     "cross-env": "^7.0.3",
-    
+    "electron": "^27.0.0",
+    "electron-builder": "^24.6.4",
+    "electron-packager": "^17.1.2",
     "eslint": "^9.9.1",
     "eslint-plugin-react": "^7.35.0",
     "eslint-plugin-react-hooks": "^5.1.0-rc.0",
     "eslint-plugin-react-refresh": "^0.4.11",
     "globals": "^15.9.0",
     "jsdom": "^22.1.0",
+    "png-to-ico": "^3.0.1",
     "postcss": "^8.4.32",
+    "svg2img": "^1.0.0-beta.2",
     "tailwindcss": "^3.3.6",
     "vite": "^5.4.2",
     "vitest": "^1.0.0",
     "wait-on": "^7.0.1"
+  },
+  "build": {
+    "appId": "com.inboxguaranteed.desktop",
+    "productName": "InboxGuaranteed",
+    "icon": "build/icon",
+    "directories": {
+      "output": "release-optimized",
+      "buildResources": "build"
+    },
+    "asar": true,
+    "compression": "normal",
+    "files": [
+      "dist/**/*",
+      "electron/**/*",
+      "package.json"
+    ],
+    "win": {
+      "target": [
+        {
+          "target": "nsis",
+          "arch": ["x64"]
+        },
+        {
+          "target": "portable",
+          "arch": ["x64"]
+        }
+      ],
+      "icon": "build/icon.ico"
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "InboxGuaranteed",
+      "installerIcon": "build/icon.ico",
+      "uninstallerIcon": "build/icon.ico",
+      "installerHeaderIcon": "build/icon.ico"
+    },
+    "portable": {
+      "artifactName": "${productName}-${version}-portable.${ext}"
+    },
+    "mac": {
+      "target": ["dmg", "zip"],
+      "category": "public.app-category.productivity",
+      "icon": "build/icon.icns"
+    },
+    "dmg": {
+      "sign": false
+    },
+    "linux": {
+      "target": ["AppImage", "deb"],
+      "category": "Productivity",
+      "icon": "build/icon.png"
+    }
   }
 }

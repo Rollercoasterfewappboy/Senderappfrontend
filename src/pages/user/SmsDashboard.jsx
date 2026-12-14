@@ -6,12 +6,12 @@ export default function SmsDashboard() {
   const [view, setView] = useState('compose'); // 'compose' or 'settings'
 
   return (
-    <div className="max-w-4xl mx-auto py-8 px-4 sm:px-0">
-      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4 mb-6">
+    <div className="max-w-4xl mx-auto py-8">
+      <div className="flex items-center justify-between mb-6">
         <h2 className="text-xl font-bold">SMS Sender</h2>
-        <div className="flex flex-col sm:flex-row gap-2 w-full sm:w-auto">
-          <button onClick={() => setView('compose')} className={`w-full sm:w-auto px-3 py-2 rounded-lg ${view==='compose'?'bg-black text-white':'border border-gray-300 text-gray-700'}`}>Compose</button>
-          <button onClick={() => setView('settings')} className={`w-full sm:w-auto px-3 py-2 rounded-lg ${view==='settings'?'bg-black text-white':'border border-gray-300 text-gray-700'}`}>Settings</button>
+        <div className="flex gap-2">
+          <button onClick={() => setView('compose')} className={`px-3 py-1 rounded ${view==='compose'?'bg-black text-white':'border'}`}>Compose</button>
+          <button onClick={() => setView('settings')} className={`px-3 py-1 rounded ${view==='settings'?'bg-black text-white':'border'}`}>Settings</button>
         </div>
       </div>
 

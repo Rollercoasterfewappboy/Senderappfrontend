@@ -1,6 +1,6 @@
 import { useState, useEffect, useRef } from 'react'
 import { FiX, FiMail, FiAlertCircle, FiLoader, FiSettings } from 'react-icons/fi'
-import axios from 'axios'
+import axios from '../../utils/apiClient'
 import toast from 'react-hot-toast'
 import PlaceholderInsertModal from './PlaceholderInsertModal'
 import { getPublicIP } from '../../utils/ipHelper'
@@ -126,7 +126,7 @@ export default function SendNoteModal({ isOpen, onClose, note }) {
       // Fetch user's public IP for validation
       let clientPublicIP
       try {
-        clientPublicIP = await getPublicIP()
+        clientPublicIP = await getPublicIP({ forceRefresh: true })
       } catch (ipError) {
         console.error('Failed to fetch public IP:', ipError)
         setError('Unable to verify your IP address. Please check your internet connection and try again.')

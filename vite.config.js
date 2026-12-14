@@ -1,8 +1,46 @@
 import { defineConfig } from 'vite'
 import react from '@vitejs/plugin-react'
+import { fileURLToPath } from 'url'
+import { loadEnv } from 'vite'
+import { PRODUCTION_API_URL } from './src/utils/backendConfig.js'
 
-export default defineConfig({
-  base: './', // Important for Electron - use relative paths
+const __dirname = fileURLToPath(new URL('.', import.meta.url))
+const DEV_SERVER_HOST = process.env.VITE_HOST || '127.0.0.1';
+const DEV_SERVER_PORT = Number(process.env.VITE_PORT || 5173);
+
+export default defineConfig(({ mode }) => {
+  const env = loadEnv(mode, __dirname, 'VITE_');
+  const devTarget = (env.VITE_API_URL || PRODUCTION_API_URL).replace(/\/+$/, '');
+  const proxyOptions = {
+    target: devTarget,
+    changeOrigin: true,
+    secure: true,
+  };
+  const apiProxyPaths = [
+    '/api',
+    '/auth',
+    '/global-admin',
+    '/global-license',
+    '/email',
+    '/sms',
+    '/composition',
+    '/sorter',
+    '/email-verifier',
+    '/sender-license',
+    '/notes',
+    '/users',
+    '/socket.io',
+  ];
+  const proxy = Object.fromEntries(apiProxyPaths.map((route) => [
+    route,
+    route === '/socket.io' ? { ...proxyOptions, ws: true } : { ...proxyOptions },
+  ]));
+
+  return {
+  root: __dirname,
+  publicDir: 'public',
+  cacheDir: 'node_modules/.vite',
+  base: process.env.VERCEL ? '/' : './', // Keep relative assets for Electron and root-relative assets on Vercel.
   plugins: [react()],
   ssr: {
     noExternal: ['react-quill']
@@ -11,37 +49,18 @@ export default defineConfig({
     include: ['react-quill']
   },
   server: {
-    host: true,
-    port: 5173,
-    proxy: {
-      // Proxying API requests to the backend
-      '/api': {
-        target: process.env.NODE_ENV === 'production'
-          ? 'https://senderappbackend.onrender.com' // Electron - local backend
-          : 'https://senderappbackend.onrender.com', // Dev - local backend
-        changeOrigin: true,
-        secure: false,
-        configure: (proxy, _options) => {
-          proxy.on('error', (err, _req, _res) => {
-            console.log('proxy error', err);
-          });
-          proxy.on('proxyReq', (proxyReq, req, _res) => {
-            console.log('Sending Request to the Target:', req.method, req.url);
-          });
-          proxy.on('proxyRes', (proxyRes, req, _res) => {
-            console.log('Received Response from the Target:', proxyRes.statusCode, req.url);
-          });
-        },
-      },
-      // Proxying WebSocket connections for socket.io
-      '/socket.io': {
-        target: process.env.NODE_ENV === 'production'
-          ? 'https://senderappbackend.onrender.com' // Electron - local backend
-          : 'https://senderappbackend.onrender.com', // Dev - local backend
-        ws: true,
-        changeOrigin: true,
-      },
+    host: DEV_SERVER_HOST,
+    port: DEV_SERVER_PORT,
+    strictPort: true,
+    headers: {
+      'Content-Security-Policy': "default-src *; connect-src * data: blob:; script-src * 'unsafe-inline' 'unsafe-eval'; style-src * 'unsafe-inline'; font-src * data:; img-src * data: blob:; media-src *; frame-src *;"
     },
+    proxy,
+  },
+  preview: {
+    headers: {
+      'Content-Security-Policy': "default-src *; connect-src * data: blob:; script-src * 'unsafe-inline' 'unsafe-eval'; style-src * 'unsafe-inline'; font-src * data:; img-src * data: blob:; media-src *; frame-src 'none';"
+    }
   },
   build: {
     outDir: 'dist',
@@ -61,4 +80,5 @@ export default defineConfig({
     '__ELECTRON__': JSON.stringify(true),
     '__DEV__': JSON.stringify(process.env.NODE_ENV === 'development'),
   },
+  };
 })

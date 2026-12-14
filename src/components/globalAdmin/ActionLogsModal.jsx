@@ -1,6 +1,6 @@
 import { useState, useEffect } from 'react'
 import { FiX, FiLoader, FiDownload } from 'react-icons/fi'
-import axios from 'axios'
+import axios from '../../utils/apiClient'
 import toast from 'react-hot-toast'
 
 export default function ActionLogsModal({ isOpen, onClose }) {

@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { FiX, FiLock } from 'react-icons/fi'
-import axios from 'axios'
+import axios from '../../utils/apiClient'
 import toast from 'react-hot-toast'
 import { useNavigate } from 'react-router-dom'
 

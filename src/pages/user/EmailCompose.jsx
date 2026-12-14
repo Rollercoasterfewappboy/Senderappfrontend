@@ -1,9 +1,11 @@
-import { useState, useEffect, useRef } from 'react';
+import { useState, useEffect, useLayoutEffect, useRef } from 'react';
+import axios from '../../utils/apiClient';
 import ReactQuill from 'react-quill';
 import 'react-quill/dist/quill.snow.css';
 import PlaceholderInsertModal from '../../components/common/PlaceholderInsertModal';
 import { htmlToPlainText as sanitizeHtmlToPlainText } from '../../utils/htmlSanitizer';
 import { FiImage, FiTrash2, FiLink } from 'react-icons/fi';
+import { loadCompositionDraftFiles, saveCompositionDraftFiles } from '../../utils/compositionDraftFiles';
 
 // ============================================================
 // DEFENSIVE HELPER: Safely convert FileList or array-like objects
@@ -54,6 +56,160 @@ const detectPlaceholders = (text) => {
   return placeholders;
 };
 
+const extractMeaningfulSubjectPhrase = (headings = [], paragraphs = [], ctaText = '', subject = '', visibleText = '') => {
+  const candidates = [];
+  const addCandidate = (value, baseScore = 0) => {
+    if (!value || typeof value !== 'string') return;
+    const normalized = htmlToPlainText(value)
+      .replace(/^re:\s*/i, '')
+      .replace(/^subject:\s*/i, '')
+      .replace(/^hello\s+/i, '')
+      .replace(/^hi\s+/i, '')
+      .trim();
+    if (!normalized) return;
+    const words = normalized.split(/\s+/).filter(Boolean);
+    if (words.length < 2 || words.length > 12) return;
+    if (/^(important update|business update|message from|update from|follow up|thank you|hello|hi)$/i.test(normalized)) return;
+
+    let score = baseScore;
+    if (words.length <= 4) score += 2;
+    if (/^(your|the|a|an|this|that|please|we|our)\b/i.test(normalized)) score -= 1;
+    if (/\b(payroll|statement|invoice|receipt|payment|order|proposal|quote|quotation|contract|support|report|benefits|hr|human resources|announcement|launch)\b/i.test(normalized)) score += 4;
+    if (/\b(ready|available|updated|review|follow up|response|confirmation|request|status|reminder|notice)\b/i.test(normalized)) score += 2;
+    candidates.push({ value: normalized, score });
+  };
+
+  headings.forEach((heading) => addCandidate(heading, 6));
+  paragraphs.forEach((paragraph) => addCandidate(paragraph, 3));
+  if (ctaText) addCandidate(ctaText, 2);
+  if (subject) addCandidate(subject, 2);
+  if (visibleText) addCandidate(visibleText, 1);
+
+  if (candidates.length === 0) return '';
+  candidates.sort((a, b) => b.score - a.score || a.value.length - b.value.length);
+  return candidates[0].value;
+};
+
+const inferDepartmentContext = (text) => {
+  const combined = String(text || '').toLowerCase();
+  if (/payroll|salary|pay stub|pay period|w-2|direct deposit/.test(combined)) return 'payroll';
+  if (/benefit|benefits|insurance|open enrollment|hr|human resources/.test(combined)) return 'hr';
+  if (/invoice|billing|payment|receipt|finance|accounts/.test(combined)) return 'finance';
+  if (/support|help|issue|question|ticket/.test(combined)) return 'support';
+  if (/proposal|quote|quotation|sales|offer|estimate/.test(combined)) return 'sales';
+  if (/contract|legal|agreement|nda|mou/.test(combined)) return 'legal';
+  return 'general';
+};
+
+const buildFrontendEmailAnalysis = (draft) => {
+  const bodyHtml = extractBodyContent(draft.body || '');
+  const bodyText = htmlToPlainText(bodyHtml);
+  const visibleText = [draft.bodyPlainText, bodyText, bodyHtml]
+    .filter(Boolean)
+    .join(' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  const headings = [...bodyHtml.matchAll(/<h[1-6][^>]*>([\s\S]*?)<\/h[1-6]>/gi)]
+    .map((match) => htmlToPlainText(match[1]))
+    .filter(Boolean);
+  const paragraphs = [...bodyHtml.matchAll(/<p[^>]*>([\s\S]*?)<\/p>/gi)]
+    .map((match) => htmlToPlainText(match[1]))
+    .filter(Boolean);
+  const listItems = [...bodyHtml.matchAll(/<li[^>]*>([\s\S]*?)<\/li>/gi)]
+    .map((match) => htmlToPlainText(match[1]))
+    .filter(Boolean);
+  const links = [...bodyHtml.matchAll(/<a[^>]+href=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi)]
+    .map((match) => ({ text: htmlToPlainText(match[2]), url: match[1] }))
+    .filter((link) => link.text || link.url);
+
+  const attachmentNames = Array.isArray(draft.attachments)
+    ? draft.attachments.map((file) => String(file?.name || file?.filename || '').trim()).filter(Boolean)
+    : [];
+
+  const combinedText = [
+    visibleText,
+    draft.subject,
+    draft.ctaText,
+    draft.ctaLink,
+    ...headings,
+    ...paragraphs,
+    ...listItems,
+    ...attachmentNames,
+  ].filter(Boolean).join(' ').toLowerCase();
+
+  const tokens = Array.from(new Set(combinedText.split(/[^a-z0-9]+/).filter(Boolean)));
+
+  const category = /invoice|billing statement|balance due|amount due|payment due|statement/i.test(combinedText)
+    ? 'invoice'
+    : /receipt|payment received|paid in full|payment confirmation|thank you for your payment/i.test(combinedText)
+      ? 'receipt'
+      : /payment request|please pay|pay now|payment reminder|payment is due/i.test(combinedText)
+        ? 'payment'
+        : /support|help|issue|question|concern|ticket|request for assistance|trouble/i.test(combinedText)
+          ? 'support'
+          : /order confirmation|order number|your order|purchase order|shipment|fulfillment|tracking/i.test(combinedText)
+            ? 'order'
+            : /proposal|project proposal|business proposal|pitch|offer/i.test(combinedText)
+              ? 'proposal'
+              : /quotation|quote request|price quote|pricing quote|estimate/i.test(combinedText)
+                ? 'quotation'
+                : /contract|agreement|terms and conditions|nda|mou|signed contract/i.test(combinedText)
+                  ? 'contract'
+                  : /report|summary|analytics|monthly report|quarterly report|performance report/i.test(combinedText)
+                    ? 'report'
+                    : /marketing|campaign|newsletter|promotion|announcement|launch/i.test(combinedText)
+                      ? 'marketing'
+                      : 'general';
+
+  const intent = category === 'invoice' || category === 'receipt' || category === 'payment'
+    ? 'billing'
+    : category === 'order'
+      ? 'order'
+      : category === 'proposal' || category === 'quotation'
+        ? 'sales'
+        : category === 'contract'
+          ? 'legal'
+          : category === 'support'
+            ? 'support'
+            : category === 'marketing'
+              ? 'marketing'
+              : category === 'report'
+                ? 'operations'
+                : 'general';
+
+  const businessName = [draft.fromName, draft.fromEmail?.split('@')[0], 'Business']
+    .filter(Boolean)[0] || 'Business';
+
+  const subjectPhrase = extractMeaningfulSubjectPhrase(headings, paragraphs, draft.ctaText || '', draft.subject || '', visibleText);
+  const departmentHint = inferDepartmentContext([visibleText, ...headings, ...paragraphs, ...listItems].join(' '));
+
+  return {
+    category,
+    intent,
+    businessName,
+    visibleText,
+    htmlText: bodyHtml,
+    headings,
+    paragraphs,
+    listItems,
+    links,
+    ctaText: draft.ctaText || '',
+    ctaLink: draft.ctaLink || '',
+    tokens,
+    attachmentNames,
+    subjectPhrase,
+    departmentHint,
+    selectionHints: {
+      category,
+      intent,
+      businessName,
+      recipientEmail: '',
+      ctaText: draft.ctaText || '',
+    },
+  };
+};
+
 // Suppress findDOMNode warning for react-quill by patching console.error
 const originalError = console.error;
 const patchedError = (...args) => {
@@ -87,7 +243,7 @@ const htmlToPlainText = (html) => {
   return plainText;
 };
 
-export default function EmailCompose({ onSend, onOpenSettings, fromEmailDefault }) {
+export default function EmailCompose({ onSend, onJobControl, onOpenSettings, fromEmailDefault, subjectMode = 'Manual', fromNameSelectionMode = 'Manual', activeJobId = null, activeJobState = null, activeJobSummary = null }) {
   const [form, setForm] = useState({
     to: '',
     bcc: '',
@@ -103,13 +259,23 @@ export default function EmailCompose({ onSend, onOpenSettings, fromEmailDefault 
     // attachments are File objects; you can rename them (including placeholders) below
   });
   const [sending, setSending] = useState(false);
+  const [pendingAction, setPendingAction] = useState(null);
+  const [cancelled, setCancelled] = useState(false);
   const [error, setError] = useState(null);
+  const [ipAuthError, setIpAuthError] = useState(null);
   const [success, setSuccess] = useState(null);
   // Delivery report returned from backend after an email send attempt
   const [deliveryReport, setDeliveryReport] = useState(null);
+  const handledTerminalJobRef = useRef(null);
   const [attachmentPreviews, setAttachmentPreviews] = useState([]);
+  const [previewingSubject, setPreviewingSubject] = useState(false);
+  const [previewError, setPreviewError] = useState(null);
+  const [generatedSubjectPreview, setGeneratedSubjectPreview] = useState(null);
+  const [previewingSender, setPreviewingSender] = useState(false);
+  const [senderPreview, setSenderPreview] = useState(null);
+  const [senderPreviewError, setSenderPreviewError] = useState(null);
   // ✨ Attachment filenames can include placeholders like {RECIPIENT_EMAIL}, {RECIPIENT_NAME}, {CURRENT_DATE}
-  // Examples: invoice_{RECIPIENT_EMAIL}.pdf | report_{CURRENT_DATE}_{RECIPIENT_NAME}.docx | statement_{RECIPIENT_DOMAIN}.pdf
+  // Examples: invoice_{RECIPIENT_EMAIL}.pdf | report_{CURRENT_DATE}_{RECIPIENT_NAME}.docx | statement_{CURRENT_DATE}_{RECIPIENT_DOMAIN}.pdf
   // Placeholders are rendered per recipient when the email is sent.
   
   const [showPlaceholderModal, setShowPlaceholderModal] = useState(false);
@@ -120,9 +286,205 @@ export default function EmailCompose({ onSend, onOpenSettings, fromEmailDefault 
   
   // Image in email body
   const [bodyImage, setBodyImage] = useState(null);
+  const [bodyImagePreview, setBodyImagePreview] = useState(null);
+  const [bodyImageLink, setBodyImageLink] = useState('');
+  const [liveAnalysis, setLiveAnalysis] = useState(null);
+  const [useHtml, setUseHtml] = useState(true);
+  const [useRawHtml, setUseRawHtml] = useState(false);
+  const [htmlAlignment, setHtmlAlignment] = useState('center');
+  const [htmlMarginTop, setHtmlMarginTop] = useState(24);
+  const [htmlMarginBottom, setHtmlMarginBottom] = useState(16);
+  const [draftLoaded, setDraftLoaded] = useState(false);
+  const draftDirtyRef = useRef(false);
+  const draftDataRef = useRef({});
+  const draftSaveQueueRef = useRef(Promise.resolve());
+  const latestDraftRef = useRef(null);
+  const savedFilesRef = useRef(null);
+  const hydratedRef = useRef(false);
+  const draftClearedRef = useRef(false);
+
+  const markDraftDirty = () => {
+    draftDirtyRef.current = true;
+    draftClearedRef.current = false;
+  };
+
+  const buildDraftData = () => ({
+    ...draftDataRef.current,
+    form: { ...form, attachments: [] },
+    useHtml,
+    useRawHtml,
+    htmlAlignment,
+    htmlMarginTop,
+    htmlMarginBottom,
+    bodyImagePreview: bodyImagePreview || null,
+    bodyImageName: bodyImage?.name || null,
+    bodyImageLink,
+    attachmentReferences: (Array.isArray(form.attachments) ? form.attachments : []).map(file => ({
+      name: file.name,
+      size: file.size,
+      type: file.type,
+      lastModified: file.lastModified,
+    })),
+    savedAt: Math.max(Date.now(), (Number(draftDataRef.current.savedAt) || 0) + 1),
+  });
+
+  const persistDraft = (draftData) => {
+    if (draftClearedRef.current) return;
+    try {
+      localStorage.setItem('inboxguaranteed-email-draft', JSON.stringify(draftData));
+    } catch (error) {
+      console.warn('[EmailCompose] Unable to save local email draft:', error?.message || error);
+    }
+    draftSaveQueueRef.current = draftSaveQueueRef.current
+      .then(async () => {
+        if (draftClearedRef.current) return;
+        await axios.put('/composition/drafts/active/email', {
+          title: draftData.form?.subject || '',
+          data: draftData,
+        });
+      })
+      .catch((error) => {
+        console.warn('[EmailCompose] Unable to sync email draft:', error?.message || error);
+      });
+  };
+
+  useEffect(() => {
+    if (activeJobId) {
+      setSending(true);
+    }
+  }, [activeJobId]);
+
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      let localDraft = null;
+      try {
+        localDraft = JSON.parse(localStorage.getItem('inboxguaranteed-email-draft') || 'null');
+      } catch (error) {
+        console.warn('[EmailCompose] Unable to read local email draft:', error?.message || error);
+      }
+
+      let serverDraft = null;
+      try {
+        const response = await axios.get('/composition/drafts/active/email');
+        const draft = response.data?.draft;
+        if (draft) {
+          serverDraft = {
+            data: draft.data || {},
+            savedAt: Number(draft.data?.savedAt) || new Date(draft.updatedAt || draft.createdAt || 0).getTime(),
+          };
+        }
+      } catch (error) {
+        console.warn('[EmailCompose] Unable to load server email draft:', error?.message || error);
+      }
+
+      if (cancelled) return;
+      const localSavedAt = Number(localDraft?.savedAt) || 0;
+      const serverSavedAt = Number(serverDraft?.savedAt) || 0;
+      const data = localDraft && (!serverDraft || localSavedAt > serverSavedAt)
+        ? localDraft
+        : serverDraft?.data || localDraft;
+
+      if (data && !draftDirtyRef.current) {
+        draftDataRef.current = data;
+        const attachments = await loadCompositionDraftFiles('email').catch((error) => {
+          console.warn('[EmailCompose] Unable to restore email attachments:', error?.message || error);
+          return [];
+        });
+        if (cancelled) return;
+        const references = Array.isArray(data.attachmentReferences) ? data.attachmentReferences : [];
+        const attachmentsMatchDraft = attachments.length === references.length
+          && attachments.every((file, index) => (
+            file.name === references[index].name
+            && file.size === references[index].size
+          ));
+        const restoredAttachments = attachmentsMatchDraft ? attachments : [];
+        const previews = restoredAttachments.map((file) => ({
+          type: file.type?.startsWith('image/') ? 'image' : file.type === 'application/pdf' ? 'pdf' : 'file',
+          ...(file.type?.startsWith('image/') || file.type === 'application/pdf' ? { url: URL.createObjectURL(file) } : {}),
+          name: file.name,
+        }));
+        setForm((previous) => ({
+          ...previous,
+          ...(data.form || {}),
+          attachments: restoredAttachments,
+        }));
+        setAttachmentPreviews(restoredAttachments.length
+          ? previews
+          : references.map(reference => ({ ...reference, type: 'file', isDraftReference: true })));
+        if (data.useHtml !== undefined) setUseHtml(data.useHtml);
+        if (data.useRawHtml !== undefined) setUseRawHtml(data.useRawHtml);
+        if (data.htmlAlignment) setHtmlAlignment(data.htmlAlignment);
+        if (Number.isFinite(data.htmlMarginTop)) setHtmlMarginTop(data.htmlMarginTop);
+        if (Number.isFinite(data.htmlMarginBottom)) setHtmlMarginBottom(data.htmlMarginBottom);
+        if (data.bodyImagePreview) {
+          setBodyImagePreview(data.bodyImagePreview);
+          setBodyImageLink(data.bodyImageLink || '');
+          setBodyImage({ name: data.bodyImageName || 'email-image', type: 'image/*' });
+        }
+      }
+      hydratedRef.current = true;
+      setDraftLoaded(true);
+    })();
+    return () => { cancelled = true; };
+  }, []);
+
+  useLayoutEffect(() => {
+    if (!draftLoaded || draftClearedRef.current) return undefined;
+    const data = buildDraftData();
+    draftDataRef.current = data;
+    latestDraftRef.current = data;
+    try {
+      localStorage.setItem('inboxguaranteed-email-draft', JSON.stringify(data));
+    } catch (error) {
+      console.warn('[EmailCompose] Unable to save local email draft:', error?.message || error);
+    }
+    const files = form.attachments || [];
+    if (savedFilesRef.current !== files) {
+      savedFilesRef.current = files;
+      draftSaveQueueRef.current = draftSaveQueueRef.current
+        .then(() => draftClearedRef.current ? undefined : saveCompositionDraftFiles('email', files))
+        .catch((error) => {
+          console.warn('[EmailCompose] Unable to persist local email attachments:', error?.message || error);
+        });
+    }
+    const timer = setTimeout(() => {
+      persistDraft(data);
+    }, 700);
+    return () => clearTimeout(timer);
+  }, [draftLoaded, form, useHtml, useRawHtml, htmlAlignment, htmlMarginTop, htmlMarginBottom, bodyImagePreview, bodyImage, bodyImageLink]);
+
+  useEffect(() => () => {
+    if (hydratedRef.current && !draftClearedRef.current && latestDraftRef.current) persistDraft(latestDraftRef.current);
+  }, []);
+
+  useEffect(() => {
+    const terminalState = ['Cancelled', 'Partially Cancelled', 'Completed', 'Failed'].includes(activeJobState);
+    if (!terminalState) {
+      handledTerminalJobRef.current = null;
+      return;
+    }
+    const terminalKey = `${activeJobId || 'last'}:${activeJobState}`;
+    if (handledTerminalJobRef.current === terminalKey) return;
+    handledTerminalJobRef.current = terminalKey;
+    setSending(false);
+    setPendingAction(null);
+    setDeliveryReport(activeJobSummary || { total: 0, successful: 0, failed: 0 });
+    if (activeJobState === 'Cancelled' || activeJobState === 'Partially Cancelled') {
+      setCancelled(true);
+      setError(null);
+      setSuccess(null);
+    } else if (activeJobState === 'Completed') {
+      setCancelled(false);
+      setSuccess('Email sending completed.');
+    } else {
+      setError('Email sending failed.');
+    }
+  }, [activeJobId, activeJobState, activeJobSummary]);
 
   // allow attachment renaming (we keep previews and form attachments in sync)
   const handleRenameAttachment = (idx, newName) => {
+    markDraftDirty();
     setAttachmentPreviews(prev => {
       const copy = [...prev];
       copy[idx] = { ...copy[idx], name: newName };
@@ -141,6 +503,7 @@ export default function EmailCompose({ onSend, onOpenSettings, fromEmailDefault 
 
   // Remove an attachment by index (update previews and form.attachments)
   const handleRemoveAttachment = (idx) => {
+    markDraftDirty();
     setAttachmentPreviews((prev) => {
       const copy = [...prev];
       const removed = copy.splice(idx, 1)[0];
@@ -160,8 +523,6 @@ export default function EmailCompose({ onSend, onOpenSettings, fromEmailDefault 
     });
   };
 
-  const [bodyImagePreview, setBodyImagePreview] = useState(null);
-  const [bodyImageLink, setBodyImageLink] = useState('');
   const bodyImageInputRef = useRef();
   const quillRef = useRef(null);
 
@@ -188,15 +549,6 @@ export default function EmailCompose({ onSend, onOpenSettings, fromEmailDefault 
     return plainTextToClean.trim();
   };
   // track whether user wants to include an HTML body
-  const [useHtml, setUseHtml] = useState(true);
-  
-  // ✅ NEW: Toggle between rich text editor (Quill) and raw HTML paste mode
-  const [useRawHtml, setUseRawHtml] = useState(false);
-  
-  // Alignment and spacing controls for HTML body
-  const [htmlAlignment, setHtmlAlignment] = useState('center'); // 'left', 'center', 'right'
-  const [htmlMarginTop, setHtmlMarginTop] = useState(24);
-  const [htmlMarginBottom, setHtmlMarginBottom] = useState(16);
 
   // Set default From Email from settings
   useEffect(() => {
@@ -213,7 +565,17 @@ export default function EmailCompose({ onSend, onOpenSettings, fromEmailDefault 
     setError(null);
   }, [form.to, form.bcc, form.subject, form.body, form.bodyPlainText, form.ctaText, form.ctaLink]);
 
+  useEffect(() => {
+    const analysis = buildFrontendEmailAnalysis({
+      ...form,
+      fromName: form.fromName || fromEmailDefault || 'Business',
+      fromEmail: form.fromEmail || fromEmailDefault || '',
+    });
+    setLiveAnalysis(analysis);
+  }, [form.subject, form.body, form.bodyPlainText, form.ctaText, form.ctaLink, form.fromName, form.fromEmail, form.attachments, fromEmailDefault]);
+
   const handleChange = (e) => {
+    markDraftDirty();
     const { name, value, files } = e.target;
     if (name === 'attachments') {
       // Use safe conversion helper
@@ -239,6 +601,7 @@ export default function EmailCompose({ onSend, onOpenSettings, fromEmailDefault 
   };
 
   const handleInsertPlaceholder = (placeholder) => {
+    markDraftDirty();
     if (placeholderInsertMode === 'subject') {
       setForm((prev) => ({
         ...prev,
@@ -274,9 +637,97 @@ export default function EmailCompose({ onSend, onOpenSettings, fromEmailDefault 
     setShowPlaceholderModal(true);
   };
 
+  const handlePreviewSubject = async () => {
+    if (previewingSubject) return;
+    setPreviewError(null);
+    setGeneratedSubjectPreview(null);
+    setPreviewingSubject(true);
+
+    try {
+      const bodyContent = extractBodyContent(form.body);
+      const normalizedAttachments = Array.isArray(form.attachments)
+        ? form.attachments.map((file) => ({
+            name: String(file.name || file.filename || '').trim(),
+            type: String(file.type || file.contentType || '').trim(),
+          }))
+        : [];
+
+      const res = await axios.post('/email/subject-preview', {
+        body: bodyContent,
+        bodyPlainText: form.bodyPlainText,
+        ctaText: form.ctaText,
+        ctaLink: form.ctaLink,
+        fromName: form.fromName,
+        fromEmail: form.fromEmail || fromEmailDefault,
+        attachments: normalizedAttachments,
+        analysis: liveAnalysis || buildFrontendEmailAnalysis({
+          ...form,
+          fromName: form.fromName || fromEmailDefault || 'Business',
+          fromEmail: form.fromEmail || fromEmailDefault || '',
+        }),
+      });
+
+      if (res.data && res.data.success) {
+        setGeneratedSubjectPreview(res.data.subject || 'No suggested subject available.');
+      } else {
+        setPreviewError(res.data?.error || 'Failed to generate subject preview.');
+      }
+    } catch (err) {
+      setPreviewError(err?.response?.data?.error || err.message || 'Failed to generate subject preview.');
+    } finally {
+      setPreviewingSubject(false);
+    }
+  };
+
+  const handlePreviewSelectedSender = async () => {
+    if (previewingSender) return;
+    setSenderPreviewError(null);
+    setSenderPreview(null);
+    setPreviewingSender(true);
+
+    try {
+      const bodyContent = extractBodyContent(form.body);
+      const recipients = [
+        ...(form.to ? form.to.split(',').map((value) => value.trim()).filter(Boolean) : []),
+        ...(form.bcc ? form.bcc.split(/,|\n/).map((value) => value.trim()).filter(Boolean) : []),
+      ];
+      const primaryRecipient = recipients[0] || '';
+      const payload = {
+        subject: form.subject,
+        body: bodyContent,
+        bodyPlainText: form.bodyPlainText,
+        attachments: Array.isArray(form.attachments)
+          ? form.attachments.map((file) => ({
+              filename: String(file.name || file.filename || '').trim(),
+              contentType: String(file.type || file.contentType || '').trim(),
+            }))
+          : [],
+        recipientEmail: primaryRecipient,
+        fromEmail: form.fromEmail || fromEmailDefault,
+        analysis: liveAnalysis || buildFrontendEmailAnalysis({
+          ...form,
+          fromName: form.fromName || fromEmailDefault || 'Business',
+          fromEmail: form.fromEmail || fromEmailDefault || '',
+        }),
+      };
+
+      const res = await axios.post('/email/preview-from-email', payload);
+      if (res.data?.success) {
+        setSenderPreview(res.data.selection || null);
+      } else {
+        setSenderPreviewError(res.data?.error || 'Failed to preview sender.');
+      }
+    } catch (err) {
+      setSenderPreviewError(err?.response?.data?.error || err.message || 'Failed to preview sender.');
+    } finally {
+      setPreviewingSender(false);
+    }
+  };
+
   const handleBodyImageSelect = (e) => {
     const file = e.target.files?.[0];
     if (!file) return;
+    markDraftDirty();
 
     // Validate file size (max 5MB)
     if (file.size > 5 * 1024 * 1024) {
@@ -301,6 +752,7 @@ export default function EmailCompose({ onSend, onOpenSettings, fromEmailDefault 
   };
 
   const handleRemoveBodyImage = () => {
+    markDraftDirty();
     setBodyImage(null);
     setBodyImagePreview(null);
     setBodyImageLink('');
@@ -315,6 +767,10 @@ export default function EmailCompose({ onSend, onOpenSettings, fromEmailDefault 
     // Validation: at least one recipient
     if (!form.to && !form.bcc) {
       setError('Please provide at least one recipient (To or BCC).');
+      return;
+    }
+    if (subjectMode === 'Manual' && !form.subject.trim()) {
+      setError('Subject is required in Manual mode. Please enter a subject or change the subject mode in Settings.');
       return;
     }
 
@@ -356,12 +812,71 @@ export default function EmailCompose({ onSend, onOpenSettings, fromEmailDefault 
     await performSend();
   };
 
-  const performSend = async () => {
-    setSending(true);
+  const handleCancelSend = async () => {
+    if (!activeJobId || pendingAction === 'cancel' || activeJobState === 'Stopping') return;
+    try {
+      setPendingAction('cancel');
+      setError(null);
+      await onJobControl('cancel', activeJobId);
+    } catch (err) {
+      setError(err.message || 'Failed to cancel sending.');
+    } finally {
+      setPendingAction((current) => current === 'cancel' ? null : current);
+    }
+  };
+
+  const handlePauseResumeSend = async (action) => {
+    if (!activeJobId || pendingAction) return;
+    try {
+      setPendingAction(action);
+      setError(null);
+      await onJobControl(action, activeJobId);
+    } catch (err) {
+      setError(err?.response?.data?.error || err.message || 'Unable to update sending state.');
+    } finally {
+      setPendingAction((current) => current === action ? null : current);
+    }
+  };
+
+  const handleClearComposition = async () => {
+    if (!window.confirm('Are you sure you want to clear this email composition? All entered information will be permanently removed.')) return;
+    draftDirtyRef.current = true;
+    draftClearedRef.current = true;
+    latestDraftRef.current = null;
+    setForm({
+      to: '', bcc: '', replyTo: '', subject: '', fromName: '', fromEmail: '',
+      body: '', bodyPlainText: '', ctaText: '', ctaLink: '', attachments: [],
+    });
+    setAttachmentPreviews([]);
+    setBodyImage(null);
+    setBodyImagePreview(null);
+    setBodyImageLink('');
+    setUseHtml(true);
+    setUseRawHtml(false);
+    setSuccess(null);
     setError(null);
+    try { localStorage.removeItem('inboxguaranteed-email-draft'); } catch (_) {}
+    draftSaveQueueRef.current = draftSaveQueueRef.current
+      .then(async () => {
+        await saveCompositionDraftFiles('email', []);
+        await axios.delete('/composition/drafts/active/email');
+      })
+      .catch((error) => {
+        console.warn('[EmailCompose] Unable to clear saved email draft:', error?.message || error);
+        setError('The composition was cleared locally, but the saved draft could not be deleted from the server.');
+      });
+  };
+
+  const performSend = async () => {
+    if (sending) return;
+    setSending(true);
+    setCancelled(false);
+    setError(null);
+    setIpAuthError(null);
     setSuccess(null);
     setDeliveryReport(null);
     setShowPlaceholderConfirm(false);
+    let backgroundJobQueued = false;
     
     try {
       // Extract body content if user pasted a full HTML document
@@ -464,8 +979,10 @@ console.log('[EmailCompose] About to build email payload:', {
         to: form.to.split(',').map((s) => s.trim()).filter(Boolean),
         bcc: form.bcc.split(/,|\n/).map((s) => s.trim()).filter(Boolean),
         subject: form.subject,
+        subjectMode,
         fromName: form.fromName,
         fromEmail: form.fromEmail,
+        fromNameSelectionMode: fromNameSelectionMode || 'Manual',
         replyTo: form.replyTo,
         body: useHtml ? fullHtmlDocument : null,
         bodyPlainText: plainTextVersion,
@@ -481,49 +998,78 @@ console.log('[EmailCompose] About to build email payload:', {
         htmlMarginTop: htmlMarginTop,
         htmlMarginBottom: htmlMarginBottom,
         useRawHtmlMode: useRawHtml, // Pass flag to backend to prevent re-wrapping
+        analysis: liveAnalysis || buildFrontendEmailAnalysis({
+          ...form,
+          fromName: form.fromName || fromEmailDefault || 'Business',
+          fromEmail: form.fromEmail || fromEmailDefault || '',
+        }),
       };
       
-      console.log('[EmailCompose] performSend() - Email Payload Details:', {
-        mode: useRawHtml ? 'RAW_HTML' : 'TEMPLATE_WRAPPED',
-        htmlStructure: emailPayload.body?.substring(0, 150) || 'EMPTY',
-        hasDoctype: emailPayload.body?.includes('<!DOCTYPE') ? 'YES' : 'NO',
-        hasBodyTag: emailPayload.body?.includes('<body') ? 'YES' : 'NO',
-        bodyLength: emailPayload.body?.length || 0,
-        bodyPlainText: emailPayload.bodyPlainText?.substring(0, 100) || 'EMPTY/AUTO-GENERATED',
-        bodyPlainTextLength: emailPayload.bodyPlainText?.length || 0,
-        ctaText: emailPayload.ctaText,
-        ctaLink: emailPayload.ctaLink,
-        alignment: emailPayload.htmlAlignment,
-        marginTop: emailPayload.htmlMarginTop,
-        marginBottom: emailPayload.htmlMarginBottom,
-      });
-      
       const result = await onSend(emailPayload);
-      // `handleSend` now returns the raw response data from server, even on partial failure.
-      if (result && result.summary) {
+      if (result?.jobId) {
+        backgroundJobQueued = true;
+      }
+      if (result?.cancelled) {
+        setCancelled(false);
+      }
+      if (result && result.preview) {
+        setSuccess(`Preview selected sender: ${result.selectedFromName || result.selectedFromEmail || '—'} (${result.selectedFromEmail || '—'})`);
+        setDeliveryReport(null);
+        setIpAuthError(null);
+      } else if (result && result.summary) {
         setDeliveryReport(result.summary);
       }
-      if (result && result.success) {
+      if (result && result.success && !result.preview && !result.jobId) {
         setSuccess('Email sent successfully!');
+        setIpAuthError(null);
+      } else if (result?.success && result.jobId) {
+        setSuccess('Email queued for sending.');
+        setIpAuthError(null);
       } else if (result && result.error) {
         // partial or complete failure
         let errMsg = result.error;
-        // Provide extra hint if the error looks like a network/SMTP connection timeout
-        if (errMsg.toLowerCase().includes('timeout') || errMsg.toLowerCase().includes('connection')) {
+        const ipAuthDetails = result?.detectedIp || result?.authorizedIps || result?.allowedIps || result?.reason ? {
+          detectedIp: result.detectedIp,
+          authorizedIps: result.authorizedIps || result.allowedIps,
+          reason: result.reason || result.message,
+        } : null;
+
+        if (errMsg && typeof errMsg === 'string' && (errMsg.toLowerCase().includes('timeout') || errMsg.toLowerCase().includes('connection'))) {
           errMsg += '. Please verify your SMTP host, port, credentials, and network connectivity (firewall, ISP blocking port 25/587/etc).';
         }
         setError(errMsg);
+        setIpAuthError(ipAuthDetails);
         console.error('[EmailCompose] Server indicated failure details:', result);
+      } else if (result && (result.detectedIp || result.authorizedIps || result.allowedIps || result.reason)) {
+        // Backend returned structured IP authorization / reason details but no `error` string.
+        const ipAuthDetails = {
+          detectedIp: result.detectedIp,
+          authorizedIps: result.authorizedIps || result.allowedIps,
+          reason: result.reason || result.message,
+        };
+        // Show the IP auth UI block; avoid showing a generic message.
+        setIpAuthError(ipAuthDetails);
+        setError(null);
+        console.error('[EmailCompose] IP authorization details received:', result);
       } else {
         // Unknown response shape
         setError('Failed to send email');
+        setIpAuthError(null);
         console.error('[EmailCompose] Unexpected response from onSend():', result);
       }
     } catch (err) {
       console.error('[EmailCompose] performSend() caught error:', err);
-      setError(err.message || 'Failed to send email.');
+      const rawMessage = err?.message || 'Failed to send email.';
+      const isTimeout = /timeout/i.test(rawMessage);
+      const isNetwork = /network error/i.test(rawMessage);
+      const userMessage = isTimeout
+        ? 'The email send request took longer than expected and timed out. Your message may still have been delivered. Please check send logs or try again if it did not arrive.'
+        : isNetwork
+          ? 'A network error occurred while sending your email. Please check your connection and try again.'
+          : rawMessage;
+      setError(userMessage);
     }
-    setSending(false);
+    if (!backgroundJobQueued) setSending(false);
   };
 
   // Apply alignment and spacing to the Quill editor content (.ql-editor)
@@ -626,74 +1172,157 @@ console.log('[EmailCompose] About to build email payload:', {
     }
   };
 
+  const operationState = activeJobState === 'Partially Cancelled'
+    ? 'Cancelled'
+    : activeJobId && (!activeJobState || activeJobState === 'Ready')
+      ? 'Sending'
+      : activeJobState || 'Ready';
+  const terminalOperation = ['Ready', 'Cancelled', 'Completed', 'Failed'].includes(operationState);
+  const operationInProgress = Boolean(activeJobId) && !terminalOperation;
+  const sendDisabled = sending || operationInProgress;
+
   return (
-    <div className="bg-white p-6 rounded shadow">
-      <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between mb-4">
-        <h2 className="text-xl font-bold">Compose Email</h2>
-        <button className="text-blue-600 underline" onClick={onOpenSettings}>Settings</button>
+    <div className="bg-white rounded-lg shadow overflow-hidden">
+      {/* Header */}
+      <div className="bg-gradient-to-r from-blue-600 to-blue-700 px-4 sm:px-6 py-4 sm:py-5">
+        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+          <h2 className="text-xl sm:text-2xl font-bold text-white">Compose Email</h2>
+          <button 
+            type="button"
+            onClick={onOpenSettings}
+            className="w-full sm:w-auto px-4 py-2 bg-white text-blue-600 rounded-lg font-medium hover:bg-gray-100 transition text-sm sm:text-base"
+          >
+            ⚙️ Settings
+          </button>
+        </div>
       </div>
-      <form onSubmit={handleSubmit} className="space-y-4">
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+
+      {/* Form Content */}
+      <form onSubmit={handleSubmit} onChangeCapture={markDraftDirty} className="p-4 sm:p-6 space-y-4">
+        {/* Recipients Section */}
+        <div className="space-y-4">
+          <h3 className="text-sm font-semibold text-gray-800">Recipients</h3>
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+            <div>
+              <label className="block text-xs sm:text-sm font-medium text-gray-700 mb-1">To</label>
+              <input
+                type="text"
+                name="to"
+                value={form.to}
+                onChange={handleChange}
+                className="border border-gray-300 p-3 w-full rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-transparent outline-none text-sm"
+                placeholder="recipient@example.com"
+              />
+              <p className="text-xs text-gray-500 mt-1">Use commas to separate multiple recipients</p>
+            </div>
+            <div>
+              <label className="block text-xs sm:text-sm font-medium text-gray-700 mb-1">BCC</label>
+              <textarea
+                name="bcc"
+                value={form.bcc}
+                onChange={handleChange}
+                className="border border-gray-300 p-3 w-full min-h-[60px] rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-transparent outline-none text-sm"
+                placeholder="bcc@example.com"
+              />
+              <p className="text-xs text-gray-500 mt-1">Use commas or newlines</p>
+            </div>
+          </div>
+        </div>
+
+        {/* Sender Section */}
+        <div className="border-t border-gray-200 pt-4 space-y-4">
+          <h3 className="text-sm font-semibold text-gray-800">From</h3>
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            <input
+              type="text"
+              name="fromName"
+              value={form.fromName}
+              onChange={handleChange}
+              className="border border-gray-300 p-3 w-full rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-transparent outline-none text-sm"
+              placeholder="Your Name"
+            />
+            <input
+              type="email"
+              name="fromEmail"
+              value={form.fromEmail}
+              onChange={handleChange}
+              className="border border-gray-300 p-3 w-full rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-transparent outline-none text-sm"
+              placeholder="your@email.com"
+              required
+            />
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={handlePreviewSelectedSender}
+              disabled={previewingSender}
+              className="px-3 py-2 bg-indigo-600 text-white rounded-lg hover:bg-indigo-700 transition text-sm"
+            >
+              {previewingSender ? 'Previewing…' : 'Preview Selected Sender'}
+            </button>
+            <span className="text-xs text-gray-500">Uses the backend selection rules for the current content.</span>
+          </div>
+          {senderPreview && (
+            <div className="rounded border border-indigo-200 bg-indigo-50 p-3 text-sm text-indigo-800">
+              <div className="font-semibold">Selected sender</div>
+              <div>{senderPreview.fromName || 'Business'} &lt;{senderPreview.fromEmail || '—'}&gt;</div>
+              <div className="text-xs mt-1">{senderPreview.selectionReason || ''}</div>
+            </div>
+          )}
+          {senderPreviewError && (
+            <div className="rounded border border-red-200 bg-red-50 p-3 text-sm text-red-700">{senderPreviewError}</div>
+          )}
           <input
             type="text"
-            name="to"
-            value={form.to}
+            name="replyTo"
+            value={form.replyTo}
             onChange={handleChange}
-            className="border p-3 w-full rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-transparent"
-            placeholder="To (comma separated)"
-          />
-          <textarea
-            name="bcc"
-            value={form.bcc}
-            onChange={handleChange}
-            className="border p-3 w-full min-h-[80px] rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-transparent"
-            placeholder="BCC (comma or newline separated)"
+            className="border border-gray-300 p-3 w-full rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-transparent outline-none text-sm"
+            placeholder="reply@example.com (optional)"
           />
         </div>
-        <input
-          type="text"
-          name="fromName"
-          value={form.fromName}
-          onChange={handleChange}
-          className="border p-3 w-full rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-transparent"
-          placeholder="From Name (displayed to recipient)"
-        />
-        <input
-          type="email"
-          name="fromEmail"
-          value={form.fromEmail}
-          onChange={handleChange}
-          className="border p-3 w-full rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-transparent"
-          placeholder="From Email (default from settings)"
-          required
-        />
-        <input
-          type="text"
-          name="replyTo"
-          value={form.replyTo}
-          onChange={handleChange}
-          className="border p-3 w-full rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-transparent"
-          placeholder="Reply-To (optional)"
-        />
-        <div className="flex flex-col sm:flex-row gap-3 items-start sm:items-end">
-          <div className="flex-1 w-full">
+
+        {/* Subject Section */}
+        <div className="border-t border-gray-200 pt-4 space-y-4">
+          <h3 className="text-sm font-semibold text-gray-800">Subject</h3>
+          <div className="flex flex-col sm:flex-row gap-3">
             <input
               type="text"
               name="subject"
               value={form.subject}
               onChange={handleChange}
-              className="border p-3 w-full rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-transparent"
-              placeholder="Subject"
+              className="border border-gray-300 p-3 flex-1 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-transparent outline-none text-sm"
+              placeholder="Email subject"
             />
+            <button
+              type="button"
+              onClick={() => openPlaceholderModal('subject')}
+              className="px-4 py-3 bg-green-600 text-white rounded-lg hover:bg-green-700 transition font-medium whitespace-nowrap text-sm"
+              title="Insert placeholder in subject"
+            >
+              📝 Placeholder
+            </button>
+            <button
+              type="button"
+              onClick={handlePreviewSubject}
+              disabled={previewingSubject}
+              className="px-4 py-3 bg-blue-600 text-white rounded-lg hover:bg-blue-700 transition font-medium whitespace-nowrap text-sm"
+              title="Preview generated subject"
+            >
+              {previewingSubject ? 'Previewing…' : 'Preview Subject'}
+            </button>
           </div>
-          <button
-            type="button"
-            onClick={() => openPlaceholderModal('subject')}
-            className="px-4 py-3 bg-green-600 text-white rounded-lg hover:bg-green-700 transition whitespace-nowrap w-full sm:w-auto"
-            title="Insert placeholder in subject"
-          >
-            + Placeholder
-          </button>
+          {generatedSubjectPreview && (
+            <div className="mt-3 rounded border border-blue-200 bg-blue-50 p-3 text-sm text-gray-800">
+              <div className="font-semibold text-blue-700">Suggested subject</div>
+              <div className="mt-1">{generatedSubjectPreview}</div>
+            </div>
+          )}
+          {previewError && (
+            <div className="mt-3 rounded border border-red-200 bg-red-50 p-3 text-sm text-red-700">
+              {previewError}
+            </div>
+          )}
         </div>
 
         {/* Info: Multipart/Alternative Email Format */}
@@ -703,7 +1332,7 @@ console.log('[EmailCompose] About to build email payload:', {
 
         {/* HTML Editor Section */}
         <div>
-          <div className="mb-3 flex flex-col gap-3 sm:flex-row sm:items-center">
+          <div className="mb-3 flex gap-2 items-center">
             <div className="flex-1">
               <label className="block text-sm font-semibold mb-1">📧 Email as HTML</label>
               <div className="text-sm text-black bg-gray-50 p-2 rounded border border-gray-200">
@@ -713,13 +1342,13 @@ console.log('[EmailCompose] About to build email payload:', {
             <button
               type="button"
               onClick={() => openPlaceholderModal('body')}
-              className="w-full sm:w-auto px-3 py-2 bg-green-600 text-white rounded hover:bg-green-700 whitespace-nowrap h-fit"
+              className="px-3 py-2 bg-green-600 text-white rounded hover:bg-green-700 whitespace-nowrap h-fit"
               title="Insert placeholder in HTML body"
             >
               + Placeholder
             </button>
           </div>
-          <div className="mb-3 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+          <div className="mb-3 flex items-center gap-3 justify-between">
             <div className="flex items-center gap-3">
               <input id="useHtml" type="checkbox" checked={useHtml} onChange={(e) => setUseHtml(e.target.checked)} className="h-4 w-4" />
               <label htmlFor="useHtml" className="text-sm font-semibold">Use HTML body (optional)</label>
@@ -745,7 +1374,7 @@ console.log('[EmailCompose] About to build email payload:', {
           
           {/* Alignment & Spacing Controls - HIDDEN in raw HTML mode */}
           {useHtml && !useRawHtml && (
-            <div className="mb-3 p-3 bg-gray-50 rounded border border-gray-200 flex flex-col gap-4 sm:flex-row sm:items-end flex-wrap">
+            <div className="mb-3 p-3 bg-gray-50 rounded border border-gray-200 flex gap-4 items-end flex-wrap">
               <div>
                 <label className="text-xs font-semibold text-gray-600 block mb-2">📍 Alignment:</label>
                 <div className="flex gap-1">
@@ -819,7 +1448,10 @@ console.log('[EmailCompose] About to build email payload:', {
             <textarea
               name="bodyRawHtml"
               value={form.body}
-              onChange={(e) => setForm((prev) => ({ ...prev, body: e.target.value }))}
+              onChange={(e) => {
+                markDraftDirty();
+                setForm((prev) => ({ ...prev, body: e.target.value }));
+              }}
               className="border p-2 w-full min-h-[200px] font-mono text-sm mb-3"
               placeholder="Paste complete HTML documents here (including <!DOCTYPE>, <html>, <body> tags). Raw HTML will be sent without modification."
             />
@@ -830,7 +1462,10 @@ console.log('[EmailCompose] About to build email payload:', {
             <ReactQuill
               ref={quillRef}
               value={form.body}
-              onChange={(value) => setForm((prev) => ({ ...prev, body: value }))}
+              onChange={(value) => {
+                markDraftDirty();
+                setForm((prev) => ({ ...prev, body: value }));
+              }}
               theme="snow"
               className="bg-white"
               style={{ minHeight: 120 }}
@@ -844,7 +1479,7 @@ console.log('[EmailCompose] About to build email payload:', {
         <div className="border-t pt-4">
           {/* CTA Text Field */}
           <div className="mb-4 pb-4 border-b">
-            <div className="mb-3 flex flex-col gap-3 sm:flex-row sm:items-end">
+            <div className="mb-3 flex gap-2 items-end">
               <div className="flex-1">
                 <label className="block text-sm font-semibold mb-1">📝 CTA Text (Optional)</label>
                 <div className="text-sm text-purple-600 bg-purple-50 p-2 rounded border border-purple-200 mb-2">
@@ -854,7 +1489,7 @@ console.log('[EmailCompose] About to build email payload:', {
               <button
                 type="button"
                 onClick={() => openPlaceholderModal('ctaText')}
-                className="w-full sm:w-auto px-3 py-2 bg-green-600 text-white rounded hover:bg-green-700 whitespace-nowrap h-fit"
+                className="px-3 py-2 bg-green-600 text-white rounded hover:bg-green-700 whitespace-nowrap h-fit"
                 title="Insert placeholder in CTA text"
               >
                 + Placeholder
@@ -874,7 +1509,7 @@ console.log('[EmailCompose] About to build email payload:', {
           </div>
 
           {/* CTA Link Field */}
-          <div className="mb-3 flex flex-col gap-3 sm:flex-row sm:items-end">
+          <div className="mb-3 flex gap-2 items-end">
             <div className="flex-1">
               <label className="block text-sm font-semibold mb-1">🔗 CTA Link (Optional)</label>
               <div className="text-sm text-blue-600 bg-blue-50 p-2 rounded border border-blue-200 mb-2">
@@ -884,7 +1519,7 @@ console.log('[EmailCompose] About to build email payload:', {
             <button
               type="button"
               onClick={() => openPlaceholderModal('ctaLink')}
-              className="w-full sm:w-auto px-3 py-2 bg-green-600 text-white rounded hover:bg-green-700 whitespace-nowrap h-fit"
+              className="px-3 py-2 bg-green-600 text-white rounded hover:bg-green-700 whitespace-nowrap h-fit"
               title="Insert placeholder in CTA link"
             >
               + Placeholder
@@ -1010,12 +1645,41 @@ console.log('[EmailCompose] About to build email payload:', {
         </div>
 
         {error && <div className="text-red-600">{error}</div>}
+        {ipAuthError && (
+          <div className="mt-4 p-4 border border-red-300 rounded-lg bg-red-50 text-sm text-red-900">
+            <div className="font-semibold text-red-800 mb-2">IP Authorization Failed</div>
+            <p>Your request could not be processed because your current public IP address is not authorized to send emails.</p>
+            {ipAuthError.detectedIp && (
+              <div className="mt-3">
+                <p className="font-semibold">Detected Public IP</p>
+                <div className="font-mono bg-white p-2 rounded border border-red-200 mt-1">{ipAuthError.detectedIp}</div>
+              </div>
+            )}
+            {ipAuthError.authorizedIps && Array.isArray(ipAuthError.authorizedIps) && ipAuthError.authorizedIps.length > 0 && (
+              <div className="mt-3">
+                <p className="font-semibold">Authorized IP Addresses</p>
+                <ul className="list-disc list-inside mt-1 space-y-1 text-gray-800">
+                  {ipAuthError.authorizedIps.map((item, idx) => (
+                    <li key={idx} className="font-mono">{item}</li>
+                  ))}
+                </ul>
+              </div>
+            )}
+            <div className="mt-3">
+              <p className="font-semibold">How to Resolve</p>
+              <p>
+                Your current IP address is not included in the list of authorized IP addresses. Add <span className="font-mono">{ipAuthError.detectedIp}</span> to your authorized IP list in your account settings, or ask your administrator to add it, then try sending again.
+              </p>
+            </div>
+          </div>
+        )}
+        {cancelled && !error && <div className="text-orange-600">This operation has stopped sending and this operation has been canceled.</div>}
         {success && <div className="text-green-600">{success}</div>}
         {deliveryReport && (
           <div className="mt-4 p-4 border rounded-lg bg-gray-50">
-            <h3 className="text-lg font-semibold mb-2">Email Sending Completed</h3>
+            <h3 className="text-lg font-semibold mb-2">Email Operation Complete</h3>
             <p className="text-sm">Total Emails Processed: <strong>{deliveryReport.total}</strong></p>
-            <p className="text-sm text-green-700">Successfully Sent: <strong>{deliveryReport.successful}</strong></p>
+            <p className="text-sm text-green-700">Accepted by SMTP: <strong>{deliveryReport.successful}</strong></p>
             <p className="text-sm text-red-700">Failed: <strong>{deliveryReport.failed}</strong></p>
           </div>
         )}
@@ -1045,7 +1709,7 @@ console.log('[EmailCompose] About to build email payload:', {
                   Example: "{detectedPlaceholders[0]}" will be replaced with the recipient's actual value.
                 </p>
               </div>
-              <div className="flex flex-col gap-3 sm:flex-row">
+              <div className="flex gap-3">
                 <button
                   type="button"
                   onClick={() => setShowPlaceholderConfirm(false)}
@@ -1066,13 +1730,74 @@ console.log('[EmailCompose] About to build email payload:', {
           </div>
         )}
         
-        <button
-          type="submit"
-          className="bg-black text-white px-4 py-2 rounded disabled:opacity-60"
-          disabled={sending}
-        >
-          {sending ? 'Sending...' : 'Send Email'}
-        </button>
+        <div className="flex gap-3">
+          <button
+            type="submit"
+            className="bg-black text-white px-4 py-2 rounded disabled:opacity-60"
+            disabled={sendDisabled}
+          >
+            {operationState === 'Stopping' ? 'Stopping...' : operationState === 'Pausing' ? 'Pausing...' : operationState === 'Resuming' ? 'Resuming...' : sendDisabled ? 'Sending...' : 'Send Email'}
+          </button>
+          <button
+            type="button"
+            onClick={handleClearComposition}
+            className="bg-white border border-gray-300 text-gray-700 px-4 py-2 rounded hover:bg-gray-50"
+          >
+            Clear
+          </button>
+          {operationInProgress && (
+            <>
+              {operationState === 'Sending' && (
+                <button
+                  type="button"
+                  onClick={() => handlePauseResumeSend('pause')}
+                  className="border border-gray-400 bg-white text-gray-800 px-4 py-2 rounded hover:bg-gray-50"
+                  disabled={pendingAction !== null}
+                >
+                  Pause
+                </button>
+              )}
+              {operationState === 'Pausing' && (
+                <button type="button" disabled className="border border-gray-400 bg-white text-gray-800 px-4 py-2 rounded disabled:opacity-60">
+                  Pausing...
+                </button>
+              )}
+              {operationState === 'Paused' && (
+                <button
+                  type="button"
+                  onClick={() => handlePauseResumeSend('resume')}
+                  className="border border-gray-400 bg-white text-gray-800 px-4 py-2 rounded hover:bg-gray-50"
+                  disabled={pendingAction !== null}
+                >
+                  Continue
+                </button>
+              )}
+              {operationState === 'Resuming' && (
+                <button type="button" disabled className="border border-gray-400 bg-white text-gray-800 px-4 py-2 rounded disabled:opacity-60">
+                  Pause
+                </button>
+              )}
+              {operationState === 'Stopping' && (
+                <>
+                  <button type="button" disabled className="border border-gray-400 bg-white text-gray-800 px-4 py-2 rounded disabled:opacity-60">
+                    Pause
+                  </button>
+                  <button type="button" disabled className="border border-gray-400 bg-white text-gray-800 px-4 py-2 rounded disabled:opacity-60">
+                    Continue
+                  </button>
+                </>
+              )}
+              <button
+                type="button"
+                onClick={handleCancelSend}
+                className="bg-red-600 text-white px-4 py-2 rounded hover:bg-red-700"
+                disabled={operationState === 'Stopping' || pendingAction === 'cancel'}
+              >
+                {operationState === 'Stopping' ? 'Stopping...' : 'Stop'}
+              </button>
+            </>
+          )}
+        </div>
       </form>
 
       {/* Placeholder Insert Modal */}

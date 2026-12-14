@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { FiEye, FiEyeOff, FiMail, FiLock, FiKey } from 'react-icons/fi'
-import axios from 'axios'
+import axios from '../../utils/apiClient'
 import toast from 'react-hot-toast'
 
 export default function GlobalAdminLogin({ onLogin }) {
@@ -25,7 +25,7 @@ export default function GlobalAdminLogin({ onLogin }) {
     setLoading(true)
 
     try {
-      const response = await axios.post('/global-admin/login', formData)
+      const response = await axios.post('/api/global-admin/login', formData)
       
       if (response.data.token) {
         onLogin(response.data.token)

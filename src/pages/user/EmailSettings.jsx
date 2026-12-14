@@ -1,5 +1,5 @@
 import { useState, useEffect } from 'react';
-import axios from 'axios';
+import axios from '../../utils/apiClient';
 import toast from 'react-hot-toast';
 import { useNavigate } from 'react-router-dom';
 
@@ -12,6 +12,37 @@ const DEFAULT_SMTP_CONFIG = {
   password: '',
   encryption: 'ssl',
   requireAuth: true,
+  multithreadingEnabled: true,
+  threadCount: 5,
+  maxConcurrentConnections: 5,
+  connectionTimeout: 30000,
+  autoAdjustThreads: true,
+  sendingDelayEnabled: false,
+  sendingDelay: 0,
+  sendingDelayUnit: 'seconds',
+  delayScope: 'global',
+  randomizedDelayEnabled: false,
+  minimumDelay: 0,
+  maximumDelay: 0,
+  retryEnabled: true,
+  maxRetryAttempts: 3,
+};
+
+const RECOMMENDED_ADVANCED_SMTP_CONFIG = {
+  multithreadingEnabled: true,
+  threadCount: 5,
+  maxConcurrentConnections: 5,
+  connectionTimeout: 30000,
+  autoAdjustThreads: true,
+  sendingDelayEnabled: false,
+  sendingDelay: 0,
+  sendingDelayUnit: 'seconds',
+  delayScope: 'global',
+  randomizedDelayEnabled: false,
+  minimumDelay: 0,
+  maximumDelay: 0,
+  retryEnabled: true,
+  maxRetryAttempts: 3,
 };
 
 export default function EmailSettings({ onSave, onCancel, initialSettings }) {
@@ -22,6 +53,8 @@ export default function EmailSettings({ onSave, onCancel, initialSettings }) {
     aws: { username: '', password: '', region: '' },
     resend: { apiKey: '' },
     fromEmail: '',
+    subjectMode: 'Manual',
+    fromNameSelectionMode: 'Manual',
   });
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState(false);
@@ -31,7 +64,11 @@ export default function EmailSettings({ onSave, onCancel, initialSettings }) {
   // Sync form with initialSettings
   useEffect(() => {
     if (initialSettings) {
-      setForm(prev => ({ ...prev, ...initialSettings }));
+      setForm(prev => ({
+        ...prev,
+        ...initialSettings,
+        fromNameSelectionMode: initialSettings.fromNameSelectionMode || initialSettings.fromEmailSelectionMode || prev.fromNameSelectionMode || 'Manual',
+      }));
     }
   }, [initialSettings]);
 
@@ -45,6 +82,15 @@ export default function EmailSettings({ onSave, onCancel, initialSettings }) {
       newSmtp[index] = { ...newSmtp[index], [field]: value };
       return { ...prev, smtp: newSmtp };
     });
+  };
+
+  const resetAdvancedSmtpConfig = (index) => {
+    setForm((prev) => ({
+      ...prev,
+      smtp: prev.smtp.map((config, configIndex) => configIndex === index
+        ? { ...config, ...RECOMMENDED_ADVANCED_SMTP_CONFIG }
+        : config),
+    }));
   };
 
   const addSmtpConfig = () => {
@@ -77,8 +123,16 @@ export default function EmailSettings({ onSave, onCancel, initialSettings }) {
     }));
   };
 
+  const handleSubjectModeChange = (value) => {
+    setForm(prev => ({ ...prev, subjectMode: value }));
+  };
+
   const handleFromEmailChange = (value) => {
     setForm(prev => ({ ...prev, fromEmail: value }));
+  };
+
+  const handleFromNameSelectionModeChange = (value) => {
+    setForm(prev => ({ ...prev, fromNameSelectionMode: value }));
   };
 
   const handleSubmit = async (e) => {
@@ -138,9 +192,9 @@ export default function EmailSettings({ onSave, onCancel, initialSettings }) {
 
         {form.provider === 'smtp' && (
           <div>
-            <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between mb-4">
+            <div className="flex items-center justify-between mb-4">
               <h3 className="text-lg font-semibold">SMTP Configurations</h3>
-              <button type="button" onClick={addSmtpConfig} className="bg-blue-500 text-white px-3 py-2 rounded-lg text-sm w-full sm:w-auto">
+              <button type="button" onClick={addSmtpConfig} className="bg-blue-500 text-white px-3 py-1 rounded text-sm">
                 Add SMTP
               </button>
             </div>
@@ -165,7 +219,7 @@ export default function EmailSettings({ onSave, onCancel, initialSettings }) {
                       </button>
                     </div>
                   </div>
-                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                  <div className="grid grid-cols-2 gap-3">
                     <input
                       type="text"
                       placeholder="Name"
@@ -229,6 +283,91 @@ export default function EmailSettings({ onSave, onCancel, initialSettings }) {
                       </>
                     )}
                   </div>
+                  <div className="mt-4 space-y-3">
+                    <details className="rounded border bg-white p-3">
+                      <summary className="cursor-pointer font-semibold">Multithreading Configuration</summary>
+                      <p className="mt-2 text-xs text-gray-600">Bounded worker concurrency for this SMTP entry. Ordered SMTP failover remains unchanged.</p>
+                      <div className="mt-3 grid grid-cols-2 gap-3">
+                        <label className="flex items-center gap-2 text-sm">
+                          <input type="checkbox" checked={smtp.multithreadingEnabled ?? false} onChange={(e) => handleSmtpChange(index, 'multithreadingEnabled', e.target.checked)} />
+                          Enable multithreaded sending
+                        </label>
+                        <label className="text-sm">Sending threads (1-30)
+                          <input type="number" min="1" max="30" step="1" value={smtp.threadCount ?? 5} onChange={(e) => handleSmtpChange(index, 'threadCount', Number(e.target.value))} className="mt-1 w-full border p-2" />
+                        </label>
+                        <label className="text-sm">Max concurrent SMTP connections (1-30)
+                          <input type="number" min="1" max="30" step="1" value={smtp.maxConcurrentConnections ?? 5} onChange={(e) => handleSmtpChange(index, 'maxConcurrentConnections', Number(e.target.value))} className="mt-1 w-full border p-2" />
+                        </label>
+                        <label className="text-sm">Connection timeout (milliseconds)
+                          <input type="number" min="1000" max="120000" step="1000" value={smtp.connectionTimeout ?? 30000} onChange={(e) => handleSmtpChange(index, 'connectionTimeout', Number(e.target.value))} className="mt-1 w-full border p-2" />
+                        </label>
+                      </div>
+                    </details>
+
+                    <details className="rounded border bg-white p-3">
+                      <summary className="cursor-pointer font-semibold">Sending Delay Configuration</summary>
+                      <p className="mt-2 text-xs text-gray-600">Delay is off by default. A global delay spaces submissions across all worker threads; enable pacing only when required by your provider&apos;s sending limits. Randomization does not override provider limits.</p>
+                      <div className="mt-3 grid grid-cols-2 gap-3">
+                        <label className="flex items-center gap-2 text-sm">
+                          <input type="checkbox" checked={smtp.sendingDelayEnabled ?? false} onChange={(e) => handleSmtpChange(index, 'sendingDelayEnabled', e.target.checked)} />
+                          Enable sending delay
+                        </label>
+                        <label className="text-sm">Delay unit
+                          <select value={smtp.sendingDelayUnit || 'seconds'} onChange={(e) => handleSmtpChange(index, 'sendingDelayUnit', e.target.value)} className="mt-1 w-full border p-2">
+                            <option value="seconds">Seconds</option>
+                            <option value="milliseconds">Milliseconds</option>
+                          </select>
+                        </label>
+                        <label className="text-sm">Delay between emails
+                          <input type="number" min="0" step="any" value={smtp.sendingDelay ?? 0} onChange={(e) => handleSmtpChange(index, 'sendingDelay', Number(e.target.value))} className="mt-1 w-full border p-2" />
+                        </label>
+                        <label className="text-sm">Delay scope
+                          <select value={smtp.delayScope || 'global'} onChange={(e) => handleSmtpChange(index, 'delayScope', e.target.value)} className="mt-1 w-full border p-2">
+                            <option value="global">Global (shared by workers)</option>
+                            <option value="per-thread">Per thread</option>
+                          </select>
+                        </label>
+                        <label className="flex items-center gap-2 text-sm">
+                          <input type="checkbox" checked={smtp.randomizedDelayEnabled ?? false} onChange={(e) => handleSmtpChange(index, 'randomizedDelayEnabled', e.target.checked)} />
+                          Randomized delay range
+                        </label>
+                        {smtp.randomizedDelayEnabled && (
+                          <>
+                            <label className="text-sm">Minimum delay
+                              <input type="number" min="0" step="any" value={smtp.minimumDelay ?? 5} onChange={(e) => handleSmtpChange(index, 'minimumDelay', Number(e.target.value))} className="mt-1 w-full border p-2" />
+                            </label>
+                            <label className="text-sm">Maximum delay
+                              <input type="number" min="0" step="any" value={smtp.maximumDelay ?? 15} onChange={(e) => handleSmtpChange(index, 'maximumDelay', Number(e.target.value))} className="mt-1 w-full border p-2" />
+                            </label>
+                          </>
+                        )}
+                      </div>
+                    </details>
+
+                    <details className="rounded border bg-white p-3">
+                      <summary className="cursor-pointer font-semibold">Intelligent Sending Rate</summary>
+                      <label className="mt-3 flex items-center gap-2 text-sm">
+                        <input type="checkbox" checked={smtp.autoAdjustThreads ?? false} onChange={(e) => handleSmtpChange(index, 'autoAdjustThreads', e.target.checked)} />
+                        Automatically reduce concurrency after transient failures and recover cautiously after stable sends
+                      </label>
+                    </details>
+
+                    <details className="rounded border bg-white p-3">
+                      <summary className="cursor-pointer font-semibold">Retry Management</summary>
+                      <div className="mt-3 grid grid-cols-2 gap-3">
+                        <label className="flex items-center gap-2 text-sm">
+                          <input type="checkbox" checked={smtp.retryEnabled ?? false} onChange={(e) => handleSmtpChange(index, 'retryEnabled', e.target.checked)} />
+                          Retry temporary failures
+                        </label>
+                        <label className="text-sm">Maximum retry attempts (0-10)
+                          <input type="number" min="0" max="10" step="1" value={smtp.maxRetryAttempts ?? 3} onChange={(e) => handleSmtpChange(index, 'maxRetryAttempts', Number(e.target.value))} className="mt-1 w-full border p-2" />
+                        </label>
+                      </div>
+                    </details>
+                    <button type="button" onClick={() => resetAdvancedSmtpConfig(index)} className="border px-3 py-1 text-sm rounded">
+                      Restore recommended defaults
+                    </button>
+                  </div>
                 </div>
               ))
             )}
@@ -275,6 +414,34 @@ export default function EmailSettings({ onSave, onCancel, initialSettings }) {
           />
         )}
 
+        <div className="mb-4">
+          <label className="block text-sm font-semibold mb-1">Subject Generation Mode</label>
+          <select
+            value={form.subjectMode}
+            onChange={(e) => handleSubjectModeChange(e.target.value)}
+            className="border p-2 w-full"
+          >
+            <option value="Manual">Manual (require typed subject)</option>
+            <option value="Preview">Preview (suggest subject before send)</option>
+            <option value="Hidden">Hidden Auto-Generate Subject</option>
+          </select>
+          <p className="text-xs text-gray-500 mt-1">Choose whether the system should generate a subject when you leave it blank.</p>
+        </div>
+
+        <div className="mb-4">
+          <label className="block text-sm font-semibold mb-1">From Name Selection Mode</label>
+          <select
+            value={form.fromNameSelectionMode || 'Manual'}
+            onChange={(e) => handleFromNameSelectionModeChange(e.target.value)}
+            className="border p-2 w-full"
+          >
+            <option value="Manual">Manual</option>
+            <option value="Preview">Preview Auto-Select</option>
+            <option value="Hidden">Hidden Auto-Generate From Name</option>
+          </select>
+          <p className="text-xs text-gray-500 mt-1">Manual keeps the typed from name. Preview auto-selects a body-based from name. Hidden auto-generates one when none is supplied.</p>
+        </div>
+
         <input
           type="email"
           placeholder="From Email"
@@ -287,17 +454,17 @@ export default function EmailSettings({ onSave, onCancel, initialSettings }) {
         {error && <div className="text-red-600">{error}</div>}
         {success && <div className="text-green-600">{success}</div>}
 
-        <div className="flex flex-col gap-3 sm:flex-row sm:flex-wrap">
-          <button type="button" onClick={() => navigate('/user/email-compose')} className="w-full sm:w-auto bg-gray-500 text-white px-4 py-2 rounded">
+        <div className="flex gap-3">
+          <button type="button" onClick={() => navigate('/user/email-compose')} className="bg-gray-500 text-white px-4 py-2 rounded">
             Back to Compose
           </button>
-          <button type="submit" disabled={saving} className="w-full sm:w-auto bg-black text-white px-4 py-2 rounded">
+          <button type="submit" disabled={saving} className="bg-black text-white px-4 py-2 rounded">
             {saving ? 'Saving...' : 'Save Settings'}
           </button>
-          <button type="button" onClick={handleTestConnection} disabled={testing} className="w-full sm:w-auto border px-4 py-2 rounded">
+          <button type="button" onClick={handleTestConnection} disabled={testing} className="border px-4 py-2 rounded">
             {testing ? 'Testing...' : 'Test Connection'}
           </button>
-          <button type="button" onClick={onCancel} className="w-full sm:w-auto border px-4 py-2 rounded">
+          <button type="button" onClick={onCancel} className="border px-4 py-2 rounded">
             Cancel
           </button>
         </div>

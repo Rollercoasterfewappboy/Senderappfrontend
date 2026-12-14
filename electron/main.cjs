@@ -1,0 +1,690 @@
+const { app, BrowserWindow, Menu, ipcMain, session } = require('electron');
+const { pathToFileURL } = require('url');
+const path = require('path');
+const fs = require('fs');
+const { spawn } = require('child_process');
+const net = require('net');
+const os = require('os');
+const isPackaged = app.isPackaged;
+const isDev =
+  process.env.NODE_ENV === 'development' ||
+  process.env.ELECTRON_IS_DEV === '1' ||
+  process.defaultApp ||
+  (!isPackaged && process.env.NODE_ENV !== 'production');
+const preferredDevPorts = [
+  Number(process.env.VITE_PORT || 5173),
+  5173,
+  5174,
+  5175,
+  4173,
+  5500,
+].filter((value, index, array) => Number.isInteger(value) && array.indexOf(value) === index);
+const devHost = process.env.VITE_HOST || '127.0.0.1';
+
+// Production `dist/index.html` is always located one level up from the electron folder.
+// In packaged mode this resolves to `app.asar/dist/index.html`.
+const productionIndexPath = path.join(__dirname, '..', 'dist', 'index.html');
+const productionIndex = pathToFileURL(productionIndexPath).href;
+
+// Global log file for packaged app diagnostics
+const userLogPath = () => {
+  try {
+    return path.join(app.getPath('userData') || os.tmpdir(), 'electron-startup.log');
+  } catch (e) {
+    return path.join(os.tmpdir(), 'electron-startup.log');
+  }
+};
+
+function writeLog(...args) {
+  try {
+    const line = `[${new Date().toISOString()}] ${args.map(a => (typeof a === 'string' ? a : JSON.stringify(a))).join(' ')}\n`;
+    fs.appendFileSync(userLogPath(), line);
+  } catch (e) {
+    // swallow - best-effort logging
+  }
+}
+
+// Crash and unhandled rejection handlers to capture silent failures in production
+process.on('uncaughtException', (err) => {
+  console.error('[Main] Uncaught Exception', err && (err.stack || err.message || err));
+  writeLog('[Main] Uncaught Exception', err && (err.stack || err.message || err));
+});
+
+process.on('unhandledRejection', (reason) => {
+  console.error('[Main] Unhandled Rejection', reason);
+  writeLog('[Main] Unhandled Rejection', reason);
+});
+
+let mainWindow;
+let backendProcess;
+let backendURL;
+const backendPort = 5000;
+let backendReady = false;
+let backendOwned = false;
+let backendError = null;
+let frontendOrigin = 'null';
+
+const hasSingleInstanceLock = app.requestSingleInstanceLock();
+if (!hasSingleInstanceLock) {
+  app.quit();
+} else {
+  app.on('second-instance', () => {
+    if (mainWindow) {
+      if (mainWindow.isMinimized()) mainWindow.restore();
+      mainWindow.focus();
+    }
+  });
+}
+
+function isBackendPortInUse() {
+  return new Promise((resolve, reject) => {
+    const socket = net.connect({ host: '127.0.0.1', port: backendPort });
+    socket.setTimeout(1000);
+    socket.once('connect', () => {
+      socket.destroy();
+      resolve(true);
+    });
+    socket.once('timeout', () => {
+      socket.destroy();
+      resolve(false);
+    });
+    socket.once('error', (error) => {
+      socket.destroy();
+      if (error.code === 'ECONNREFUSED' || error.code === 'ECONNRESET') {
+        resolve(false);
+      } else {
+        reject(error);
+      }
+    });
+  });
+}
+
+/**
+ * Start the backend Node.js server
+ */
+async function startBackend(origin = 'null') {
+  try {
+    frontendOrigin = origin || 'null';
+    backendURL = `http://127.0.0.1:${backendPort}`;
+    backendReady = false;
+    backendError = null;
+
+    if (await isBackendPortInUse()) {
+      throw new Error('Port 5000 is already in use. Close the other service and restart InboxGuaranteed.');
+    }
+
+    console.log(`[Backend] Starting on port ${backendPort}...`);
+
+    // Determine backend path.
+    // Use the local backend folder when running from the source tree or a built-but-unpacked app.
+    const devBackendPath = path.join(__dirname, '..', '..', 'senderbackend');
+    const packagedBackendPaths = [
+      path.join(process.resourcesPath, '..', 'backend'),
+      path.join(process.resourcesPath, 'backend'),
+      path.join(__dirname, '..', '..', 'backend'),
+    ];
+
+    const backendPath = !isPackaged && fs.existsSync(devBackendPath)
+      ? devBackendPath
+      : packagedBackendPaths.find((candidate) => fs.existsSync(path.join(candidate, 'server.cjs')));
+
+    if (!backendPath) {
+      throw new Error(
+        `Backend folder not found. Checked: ${[devBackendPath, ...packagedBackendPaths].join(', ')}`
+      );
+    }
+
+    const serverFile = path.join(backendPath, 'server.cjs');
+
+    if (!fs.existsSync(serverFile)) {
+      throw new Error(`Backend entry point not found: ${serverFile}`);
+    }
+
+    // Ensure the backend resolves relative paths from its own folder.
+    process.chdir(backendPath);
+
+    // Choose how to start the backend process.
+    // Dev: spawn 'node' to run the local backend directory
+    // Prod: require() the backend entrypoint so the Express server runs inside the Electron main process
+    if (isDev) {
+      const backendRuntime = 'node';
+      backendProcess = spawn(backendRuntime, [serverFile], {
+        cwd: backendPath,
+        stdio: 'inherit', // Show backend logs in console
+        env: {
+          ...process.env,
+          NODE_ENV: 'development',
+          PORT: String(backendPort),
+          HOST: '127.0.0.1',
+          FRONTEND_URL: frontendOrigin,
+          CLIENT_URL: frontendOrigin,
+        },
+      });
+      backendOwned = true;
+
+      backendProcess.on('error', (err) => {
+        console.error('[Backend] Failed to start (dev):', err);
+      });
+
+      backendProcess.on('exit', (code) => {
+        console.log(`[Backend] Exited with code ${code}`);
+        backendProcess = null;
+        backendReady = false;
+      });
+    } else {
+      process.env.PORT = String(backendPort);
+      process.env.HOST = '127.0.0.1';
+      process.env.FRONTEND_URL = frontendOrigin;
+      process.env.CLIENT_URL = frontendOrigin;
+
+      const backendModule = require(serverFile);
+      backendProcess = { inProcess: true, stopServer: backendModule.stopServer };
+      backendOwned = true;
+      const serverStarted = await backendModule.serverStartup;
+      if (!serverStarted) throw new Error('The packaged backend failed to bind to 127.0.0.1:5000.');
+      console.log('[Backend] Started via require() inside Electron main process on port', backendPort);
+    }
+
+    // Wait for backend to be ready
+    await waitForBackend(backendURL, 200, 300);
+    backendReady = true;
+    console.log('[Backend] Ready and accepting connections');
+    
+    return true;
+  } catch (error) {
+    console.error('[Backend] Startup error:', error);
+    backendError = error.message || String(error);
+    return false;
+  }
+}
+
+/**
+ * Poll backend health endpoint until ready
+ */
+const http = require('http');
+const https = require('https');
+
+async function waitForBackend(url, maxRetries = 60, delayMs = 300) {
+  const parsed = new URL(url + '/api/health');
+  const client = parsed.protocol === 'https:' ? https : http;
+
+  function checkOnce() {
+    return new Promise((resolve) => {
+      const req = client.get(parsed, (res) => {
+        // consume response and resolve based on status code
+        res.on('data', () => {});
+        res.on('end', () => {
+          resolve(res.statusCode >= 200 && res.statusCode < 300);
+        });
+      });
+      req.on('error', (err) => {
+        console.debug(`[Backend] Health check error: ${err.code || err.message}`);
+        resolve(false);
+      });
+      req.setTimeout(5000, () => {
+        req.destroy();
+        console.debug('[Backend] Health check timeout');
+        resolve(false);
+      });
+    });
+  }
+
+  console.log(`[Backend] Waiting for health endpoint at ${url}/api/health (max ${maxRetries} retries, ${delayMs}ms delay)`);
+  for (let i = 0; i < maxRetries; i++) {
+    try {
+      const ok = await checkOnce();
+      if (ok) {
+        console.log(`[Backend] Health check passed after ${i} attempts`);
+        return true;
+      }
+    } catch (err) {
+      // ignore and retry
+    }
+    if (i < maxRetries - 1) {
+      await new Promise(resolve => setTimeout(resolve, delayMs));
+    }
+  }
+
+  throw new Error(`Backend did not become ready at ${url} after ${maxRetries * delayMs}ms`);
+}
+
+async function waitForServer(url, maxRetries = 20, delayMs = 200) {
+  const parsed = new URL(url);
+  const client = parsed.protocol === 'https:' ? https : http;
+
+  function checkOnce() {
+    return new Promise((resolve) => {
+      const req = client.get(parsed, (res) => {
+        res.on('data', () => {});
+        res.on('end', () => {
+          resolve(res.statusCode >= 200 && res.statusCode < 400);
+        });
+      });
+      req.on('error', () => resolve(false));
+      req.setTimeout(5000, () => {
+        req.destroy();
+        resolve(false);
+      });
+    });
+  }
+
+  for (let i = 0; i < maxRetries; i++) {
+    try {
+      const ok = await checkOnce();
+      if (ok) return true;
+    } catch (err) {
+      // ignore and retry
+    }
+    await new Promise(resolve => setTimeout(resolve, delayMs));
+  }
+
+  throw new Error(`Server did not become ready at ${url}`);
+}
+
+async function resolveDevServerUrl() {
+  const hosts = [...new Set([devHost, '127.0.0.1', 'localhost'])];
+  const candidates = hosts.flatMap((host) => preferredDevPorts.map((port) => `http://${host}:${port}`));
+  const uniqueCandidates = [...new Set(candidates)];
+
+  for (const candidate of uniqueCandidates) {
+    try {
+      if (await waitForServer(candidate, 3, 250)) {
+        return candidate;
+      }
+    } catch (err) {
+      // ignore and try the next candidate
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Create the main application window
+ */
+async function createWindow(resolvedDevUrl = null) {
+  const defaultIconPath = path.join(__dirname, '..', isPackaged ? 'dist' : 'public', 'icon.png');
+  const iconPath = fs.existsSync(defaultIconPath)
+    ? defaultIconPath
+    : path.join(process.resourcesPath, 'icon.png');
+
+  mainWindow = new BrowserWindow({
+    width: 1400,
+    height: 900,
+    minWidth: 800,
+    minHeight: 600,
+    show: false,
+    icon: fs.existsSync(iconPath) ? iconPath : undefined,
+    webPreferences: {
+      preload: (function resolvePreload() {
+        try {
+          const candidates = [
+            path.join(__dirname, 'preload.cjs'),
+            path.join(process.resourcesPath || '', 'preload.cjs'),
+            path.join(process.resourcesPath || '', 'app.asar', 'electron', 'preload.cjs'),
+            path.join(__dirname, '..', 'electron', 'preload.cjs'),
+          ];
+
+          for (const c of candidates) {
+            if (c && fs.existsSync(c)) {
+              console.log('[Main] Using preload:', c);
+              writeLog('[Main] Using preload:', c);
+              return c;
+            }
+          }
+
+          console.warn('[Main] Preload script not found, renderer may be limited');
+          writeLog('[Main] Preload script not found, tried:', candidates);
+          return path.join(__dirname, 'preload.cjs');
+        } catch (e) {
+          console.warn('[Main] Error resolving preload path', e && e.message);
+          writeLog('[Main] Error resolving preload path', e && e.message);
+          return path.join(__dirname, 'preload.cjs');
+        }
+      })(),
+      nodeIntegration: false,
+      contextIsolation: true,
+    },
+  });
+
+  mainWindow.once('ready-to-show', () => {
+    if (mainWindow && !mainWindow.isVisible()) {
+      mainWindow.show();
+    }
+  });
+
+  let startURL = productionIndex;
+  if (isDev) {
+    try {
+      const devUrl = resolvedDevUrl || await resolveDevServerUrl();
+      if (devUrl) {
+        startURL = devUrl;
+      } else {
+        console.warn('[Window] Dev server not available, falling back to production bundle');
+        startURL = productionIndex;
+      }
+    } catch (err) {
+      console.warn('[Window] Dev server probe failed, falling back to production bundle:', err.message || err);
+      startURL = productionIndex;
+    }
+  }
+
+  // Override any incoming restrictive CSP headers so the renderer doesn't get blocked.
+  const permissiveCSP = "default-src *; script-src * 'unsafe-inline' 'unsafe-eval'; style-src * 'unsafe-inline'; img-src * data: blob:; font-src * data:; media-src *; connect-src *; frame-src 'none';";
+  const normalizeCSPHeaders = (headers) => {
+    const headerNames = Object.keys(headers);
+    headerNames.forEach((name) => {
+      if (name.toLowerCase().includes('content-security-policy')) {
+        headers[name] = Array.isArray(headers[name])
+          ? [permissiveCSP]
+          : [String(headers[name] || permissiveCSP)];
+      }
+    });
+  };
+
+  try {
+    session.defaultSession.webRequest.onHeadersReceived((details, callback) => {
+      const responseHeaders = details.responseHeaders || {};
+      normalizeCSPHeaders(responseHeaders);
+      callback({ responseHeaders });
+    });
+  } catch (err) {
+    console.warn('[Window] Failed to attach headers override:', err.message || err);
+  }
+
+  // Redirect any DevTools or favicon probe requests to safe local responses to avoid 404/CSP noise.
+  try {
+    const faviconData = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR4nGNgYAAAAAMAASsJTYQAAAAASUVORK5CYII=';
+    session.defaultSession.webRequest.onBeforeRequest((details, callback) => {
+      try {
+        const url = (details.url || '').toLowerCase();
+        if (url.includes('/.well-known/appspecific/com.chrome.devtools.json')) {
+          return callback({ redirectURL: 'data:application/json,{}' });
+        }
+        if (url.endsWith('/favicon.ico') || url.includes('/favicon.ico?')) {
+          return callback({ redirectURL: faviconData });
+        }
+      } catch (e) {
+        // ignore
+      }
+      callback({});
+    });
+  } catch (err) {
+    console.warn('[Window] Failed to attach request intercepts:', err.message || err);
+  }
+
+  if (isDev) {
+    console.log(`[Window] Loading URL: ${startURL}`);
+    await mainWindow.loadURL(startURL);
+    mainWindow.webContents.openDevTools();
+  } else {
+    // Production mode: load from dist folder
+    const distIndexPath = productionIndexPath;
+    console.log('[Window] Production mode:', {
+      isPackaged,
+      distExists: fs.existsSync(distIndexPath),
+      distPath: distIndexPath,
+      distFileURL: productionIndex,
+      resourcesPath: process.resourcesPath,
+    });
+    writeLog('[Window] Production mode', { isPackaged, distExists: fs.existsSync(distIndexPath), distPath: distIndexPath, resourcesPath: process.resourcesPath });
+
+    if (fs.existsSync(distIndexPath)) {
+      try {
+        console.log(`[Window] Loading file: ${distIndexPath}`);
+        writeLog('[Window] Loading file', distIndexPath);
+        await mainWindow.loadFile(distIndexPath);
+      } catch (err) {
+        console.error('[Window] Failed to load file, fallback to file:// URL:', err.message || err);
+        writeLog('[Window] Failed to load file', err && (err.stack || err.message || err));
+        await mainWindow.loadURL(productionIndex);
+      }
+    } else {
+      console.warn(`[Window] Dist file not found at ${distIndexPath}, attempting file:// URL: ${productionIndex}`);
+      writeLog('[Window] Dist file not found', distIndexPath, productionIndex);
+      try {
+        await mainWindow.loadURL(productionIndex);
+      } catch (err) {
+        console.error('[Window] Failed to load file:// URL:', err.message || err);
+        writeLog('[Window] Failed to load file:// URL', err && (err.stack || err.message || err));
+        // Last resort: show an error page
+        await mainWindow.loadURL('data:text/html,<h1>Failed to load application</h1><p>Contact support.</p>');
+      }
+    }
+  }
+
+  if (process.env.INBOXGUARANTEED_DEVTOOLS === '1') {
+    mainWindow.webContents.openDevTools({ mode: 'detach' });
+  }
+
+  mainWindow.webContents.on('did-fail-load', (event, errorCode, errorDescription, validatedURL, isMainFrame) => {
+    if (isMainFrame) {
+      console.error('[Window] Failed to load renderer:', { errorCode, errorDescription, validatedURL });
+    }
+  });
+
+  mainWindow.webContents.on('console-message', (event, level, message, line, sourceId) => {
+    if (level >= 2) {
+      writeLog('[Renderer] Console error', { message, line, sourceId });
+    }
+  });
+
+  mainWindow.webContents.on('crashed', (event) => {
+    console.error('[Window] Renderer process crashed:', event);
+  });
+
+  mainWindow.on('closed', () => {
+    mainWindow = null;
+  });
+}
+
+/**
+ * Graceful shutdown
+ */
+async function shutdown() {
+  if (!backendProcess || !backendOwned) return;
+  console.log('[Shutdown] Stopping owned backend...');
+
+  if (backendProcess.inProcess) {
+    if (backendProcess.stopServer) await backendProcess.stopServer();
+    return;
+  }
+
+  if (typeof backendProcess.kill === 'function') {
+    const child = backendProcess;
+    await new Promise((resolve) => {
+      const timeout = setTimeout(resolve, 5000);
+      child.once('exit', () => {
+        clearTimeout(timeout);
+        resolve();
+      });
+      child.kill('SIGTERM');
+    });
+  }
+}
+
+/**
+ * App lifecycle events
+ */
+app.on('ready', async () => {
+  if (!hasSingleInstanceLock) return;
+  console.log('[App] Starting...');
+
+  const devUrl = isDev ? await resolveDevServerUrl() : null;
+  const backendStarted = await startBackend(devUrl || 'null');
+  await createWindow(devUrl);
+
+  if (!backendStarted) {
+    console.warn('[App] Backend did not start successfully');
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('backend-error', {
+        message: backendError || 'Backend service failed to start. Some features may be unavailable.',
+      });
+    }
+  }
+});
+
+app.on('window-all-closed', () => {
+  if (process.platform !== 'darwin') {
+    app.quit();
+  }
+});
+
+app.on('activate', async () => {
+  if (mainWindow === null) {
+    if (!backendReady) await startBackend(frontendOrigin);
+    await createWindow(isDev ? await resolveDevServerUrl() : null);
+  }
+});
+
+let shutdownPromise;
+app.on('before-quit', (event) => {
+  if (!backendProcess || !backendOwned) return;
+  event.preventDefault();
+  if (shutdownPromise) return;
+  shutdownPromise = shutdown()
+    .catch((error) => console.error('[Shutdown] Backend shutdown failed:', error))
+    .finally(() => {
+      backendProcess = null;
+      backendOwned = false;
+      app.quit();
+    });
+});
+
+/**
+ * IPC handlers for frontend
+ */
+ipcMain.handle('console-log', (event, args) => {
+  console.log('[Renderer]', ...args);
+});
+
+ipcMain.handle('console-warn', (event, args) => {
+  console.warn('[Renderer]', ...args);
+});
+
+ipcMain.handle('console-error', (event, args) => {
+  console.error('[Renderer]', ...args);
+});
+
+ipcMain.handle('get-backend-url', () => {
+  return backendURL;
+});
+
+ipcMain.handle('backend-status', () => {
+  return {
+    url: backendURL,
+    port: backendPort,
+    running: backendReady,
+    ready: backendReady,
+    owned: backendOwned,
+    error: backendError,
+  };
+});
+
+ipcMain.handle('get-port', () => {
+  return backendPort;
+});
+
+ipcMain.handle('get-is-dev', () => {
+  return isDev;
+});
+
+ipcMain.handle('app-version', () => {
+  return app.getVersion();
+});
+
+ipcMain.handle('close-window', () => {
+  if (mainWindow) {
+    mainWindow.close();
+  }
+});
+
+ipcMain.handle('restart-backend', async () => {
+  if (!backendProcess) {
+    return { success: false, error: 'Backend is not running' };
+  }
+
+  if (backendProcess.inProcess || backendProcess.external) {
+    return { success: false, error: 'Backend restart is unavailable for this backend process' };
+  }
+
+  try {
+    await new Promise((resolve) => {
+      const child = backendProcess;
+      const timeout = setTimeout(resolve, 5000);
+      child.once('exit', () => {
+        clearTimeout(timeout);
+        resolve();
+      });
+      child.kill('SIGTERM');
+    });
+    backendProcess = null;
+    backendReady = false;
+    backendOwned = false;
+  } catch (err) {
+    console.warn('[Backend] Error while stopping backend for restart:', err.message);
+  }
+
+  const restarted = await startBackend(frontendOrigin);
+  return { success: restarted };
+});
+
+ipcMain.handle('get-platform', () => {
+  return process.platform;
+});
+
+ipcMain.handle('minimize-window', () => {
+  if (mainWindow) mainWindow.minimize();
+});
+
+ipcMain.handle('maximize-window', () => {
+  if (mainWindow) {
+    if (mainWindow.isMaximized()) {
+      mainWindow.unmaximize();
+    } else {
+      mainWindow.maximize();
+    }
+  }
+});
+
+/**
+ * Create application menu
+ */
+function createMenu() {
+  const template = [
+    {
+      label: 'File',
+      submenu: [
+        { role: 'quit' },
+      ],
+    },
+    {
+      label: 'Edit',
+      submenu: [
+        { role: 'undo' },
+        { role: 'redo' },
+        { type: 'separator' },
+        { role: 'cut' },
+        { role: 'copy' },
+        { role: 'paste' },
+      ],
+    },
+    {
+      label: 'View',
+      submenu: [
+        { role: 'reload' },
+        { role: 'forceReload' },
+        { role: 'toggleDevTools' },
+        { type: 'separator' },
+        { role: 'resetZoom' },
+        { role: 'zoomIn' },
+        { role: 'zoomOut' },
+      ],
+    },
+  ];
+
+  const menu = Menu.buildFromTemplate(template);
+  Menu.setApplicationMenu(menu);
+}
+
+app.whenReady().then(createMenu);

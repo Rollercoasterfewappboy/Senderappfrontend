@@ -9,7 +9,7 @@ import {
   FiActivity,
   FiCheckCircle
 } from 'react-icons/fi'
-import axios from 'axios'
+import axios from '../../utils/apiClient'
 import toast from 'react-hot-toast'
 
 export default function Dashboard() {
@@ -23,7 +23,7 @@ export default function Dashboard() {
 
   const fetchUserTimezone = async () => {
     try {
-      const response = await axios.get('/auth/profile')
+      const response = await axios.get('/api/auth/profile')
       const tz = response.data.user.preferredTimezone || 'UTC'
       console.log('📍 Dashboard: User timezone fetched:', tz)
       setUserTimezone(tz)

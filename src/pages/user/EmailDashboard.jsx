@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef } from 'react';
-import axios from 'axios';
+import axios from '../../utils/apiClient';
 import toast from 'react-hot-toast';
 import EmailCompose from './EmailCompose';
 import EmailSettings from './EmailSettings';
@@ -27,6 +27,55 @@ function safeConvertToArray(obj) {
   return [];
 }
 
+const SENT_EMAIL_STATUSES = new Set(['Accepted', 'Sent', 'Success']);
+const FAILED_EMAIL_STATUSES = new Set(['Failed']);
+
+function upsertEmailActivities(previous, incoming) {
+  const statusRank = { Queued: 0, Processing: 1, Accepted: 2, Sent: 2, Failed: 2, Unknown: 2, Cancelled: 2 };
+  const activities = [...previous];
+
+  for (const activity of incoming) {
+    if (!activity?.email) continue;
+    const key = activity.email.toLowerCase();
+    const index = activities.findIndex((item) => item.email?.toLowerCase() === key);
+    if (index < 0) {
+      activities.unshift(activity);
+      continue;
+    }
+
+    const current = activities[index];
+    if ((statusRank[current.status] || 0) > (statusRank[activity.status] || 0)) continue;
+    activities[index] = { ...current, ...activity };
+  }
+
+  return activities;
+}
+
+function toEmailActivity(recipient) {
+  const status = recipient.status === 'Accepted' || recipient.status === 'Success'
+    ? 'Accepted'
+    : recipient.status || 'Queued';
+  return {
+    email: recipient.email || recipient.recipient,
+    subject: recipient.subject || '',
+    smtpUsed: recipient.smtpUsed || null,
+    status,
+    success: SENT_EMAIL_STATUSES.has(status) ? true : FAILED_EMAIL_STATUSES.has(status) ? false : undefined,
+    error: recipient.error || null,
+    sentAt: recipient.sentAt || recipient.processedAt || null,
+  };
+}
+
+function getOperationState(job) {
+  if (job.operationState && job.operationState !== 'Ready') return job.operationState;
+  if (job.status === 'Paused') return 'Paused';
+  if (job.status === 'Cancellation Requested') return 'Stopping';
+  if (job.status === 'Partially Cancelled') return 'Cancelled';
+  if (['Completed', 'Failed', 'Cancelled'].includes(job.status)) return job.status;
+  if (['Pending', 'Queued', 'Processing'].includes(job.status)) return 'Sending';
+  return 'Ready';
+}
+
 export default function EmailDashboard() {
   const [showSettings, setShowSettings] = useState(false);
   const [settings, setSettings] = useState(null);
@@ -52,6 +101,10 @@ export default function EmailDashboard() {
   const [failedCount, setFailedCount] = useState(0);
   const [remainingCount, setRemainingCount] = useState(0);
   const [liveActivities, setLiveActivities] = useState([]);
+  const [jobMetrics, setJobMetrics] = useState(null);
+  const [currentJobId, setCurrentJobId] = useState(null);
+  const sendInFlightRef = useRef(false);
+  const sendIdempotencyRef = useRef(null);
 
   useEffect(() => {
     fetchSettings();
@@ -59,14 +112,16 @@ export default function EmailDashboard() {
     fetchSmtpLogs(smtpPage, smtpLimit);
     // Setup Socket.IO listener for real-time email progress
     let socket;
+    let disposed = false;
     (async () => {
       try {
-        const profileRes = await axios.get('/auth/profile');
+        const profileRes = await axios.get('/api/auth/profile');
+        if (disposed) return;
         const userId = profileRes.data?.user?.id || profileRes.data?.user?._id;
         if (!userId) return;
         let backendOrigin = '';
         if (axios.defaults.baseURL) {
-          backendOrigin = axios.defaults.baseURL.replace(/\/api$/,'');
+          backendOrigin = axios.defaults.baseURL.replace(/\/api$/, '');
         }
         if (!backendOrigin || backendOrigin === 'null') {
           backendOrigin = window.location.origin || undefined;
@@ -74,8 +129,10 @@ export default function EmailDashboard() {
 
         socket = ioClient(backendOrigin || undefined, {
           auth: { token: localStorage.getItem('token') || localStorage.getItem('globalAdminToken') },
-          transports: ['websocket', 'polling'],
+          path: '/socket.io/',
+          transports: ['polling', 'websocket'],
           timeout: 30000,
+          autoConnect: false,
         });
 
         socket.on('connect', () => {
@@ -92,70 +149,172 @@ export default function EmailDashboard() {
         });
 
         socket.on('email-send-start', (data) => {
+          setCurrentJobId(data.jobId);
+          sendInFlightRef.current = true;
+          setJobMetrics((previous) => ({ ...previous, ...data }));
           setQueuedTotal(data.total || 0);
-          setSentCount(0);
-          setFailedCount(0);
+          setSentCount(data.successful || 0);
+          setFailedCount(data.failed || 0);
           setRemainingCount(typeof data.remaining === 'number' ? data.remaining : (data.total || 0));
-          setLiveActivities((prev) => [{ type: 'start', ...data }, ...prev].slice(0, 100));
+          if (Array.isArray(data.recipients)) {
+            setLiveActivities(data.recipients.map(toEmailActivity));
+          } else setLiveActivities([]);
         });
 
         socket.on('email-send-progress', (data) => {
+          setJobMetrics((previous) => ({ ...previous, ...data }));
           setQueuedTotal(data.total || 0);
           setSentCount(data.successful || 0);
           setFailedCount(data.failed || 0);
           setRemainingCount(typeof data.remaining === 'number' ? data.remaining : Math.max(0, (data.total || 0) - ((data.successful || 0) + (data.failed || 0))));
           if (data.last) {
-            const last = data.last;
-            const activityEntry = {
-              email: last.email,
-              subject: last.subject || '(live)',
-              smtpUsed: last.smtpUsed || null,
-              success: typeof last.success === 'boolean' ? last.success : undefined,
-              error: last.error || null,
-              sentAt: last.sentAt || new Date().toISOString(),
-            };
-            setLiveActivities((prev) => [activityEntry, ...prev].slice(0, 100));
-            // If user is viewing first page, optimistically prepend the live entry into the table
-            setLogs((prevLogs) => {
-              try {
-                if (emailPageRef.current !== 1) return prevLogs;
-                const liveLog = {
-                  to: [(activityEntry.email || '').toString()],
-                  bcc: [],
-                  subject: activityEntry.subject || '(live)',
-                  sentAt: activityEntry.sentAt,
-                  smtpUsed: activityEntry.smtpUsed || '—',
-                  status: activityEntry.success === false ? 'Failed' : 'Success',
-                  error: activityEntry.error || null,
-                };
-                const newLogs = [liveLog, ...prevLogs];
-                // keep page size consistent
-                return newLogs.slice(0, emailLimitRef.current);
-              } catch (e) {
-                return prevLogs;
-              }
-            });
-            // adjust total count so footer shows accurate numbers
-            setEmailPagination((p) => ({ ...p, total: (p.total || 0) + (emailPageRef.current === 1 ? 1 : 0) }));
+            setLiveActivities((prev) => upsertEmailActivities(prev, [toEmailActivity(data.last)]));
           }
         });
 
         socket.on('email-send-complete', (data) => {
+          setJobMetrics((previous) => ({ ...previous, ...data }));
           setQueuedTotal(data.total || 0);
           setSentCount(data.successful || 0);
           setFailedCount(data.failed || 0);
-          setRemainingCount(0);
-          setLiveActivities((prev) => [{ type: 'complete', ...data }, ...prev].slice(0, 100));
+          setRemainingCount(typeof data.remaining === 'number' ? data.remaining : Math.max(0, (data.total || 0) - ((data.successful || 0) + (data.failed || 0))));
           fetchLogs(emailPageRef.current, emailLimitRef.current);
+          sendInFlightRef.current = false;
+          setCurrentJobId(null);
         });
+
+        socket.on('email-send-cancelled', (data) => {
+          setJobMetrics((previous) => ({ ...previous, ...data }));
+          setQueuedTotal(data.total || 0);
+          setSentCount(data.successful || 0);
+          setFailedCount(data.failed || 0);
+          setRemainingCount(Math.max(0, (data.total || 0) - ((data.successful || 0) + (data.failed || 0))));
+          fetchLogs(emailPageRef.current, emailLimitRef.current);
+          sendInFlightRef.current = false;
+          setCurrentJobId(null);
+        });
+        if (!disposed) socket.connect();
       } catch (e) {
-        console.warn('[EmailDashboard] Socket setup failed:', e.message || e);
+        if (!disposed) console.warn('[EmailDashboard] Socket setup failed:', e.message || e);
       }
     })();
     return () => {
-      try { if (socket) socket.disconnect(); } catch (e) {}
+      disposed = true;
+      if (socket) {
+        socket.removeAllListeners();
+        socket.disconnect();
+      }
     };
   }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    axios.get('/composition/sending-jobs').then((response) => {
+      if (cancelled) return;
+      const activeJob = (response.data?.jobs || []).find((job) =>
+        job.channel === 'email' &&
+        ['Pending', 'Queued', 'Processing', 'Paused', 'Cancellation Requested'].includes(job.status)
+      );
+      if (activeJob) {
+        sendInFlightRef.current = true;
+        setCurrentJobId(activeJob._id);
+        setJobMetrics((previous) => ({
+          ...previous,
+          status: activeJob.status,
+          operationState: getOperationState(activeJob),
+        }));
+      }
+    }).catch((error) => {
+      console.warn('[EmailDashboard] Failed to restore active email progress:', error?.message || error);
+    });
+    return () => { cancelled = true; };
+  }, []);
+
+  useEffect(() => {
+    if (!currentJobId) return undefined;
+    let stopped = false;
+    let polling = false;
+    const pollJob = async () => {
+      if (stopped || polling) return;
+      polling = true;
+      try {
+        const response = await axios.get(`/composition/sending-jobs/${currentJobId}`);
+        const job = response.data?.job;
+        if (!job || stopped) return;
+
+        const recipients = (job.recipients || []).map((recipient) => toEmailActivity(recipient));
+        const uniqueRecipients = [...new Map(
+          recipients.filter((recipient) => recipient.email).map((recipient) => [recipient.email.toLowerCase(), recipient])
+        ).values()];
+        const successful = uniqueRecipients.filter((recipient) => SENT_EMAIL_STATUSES.has(recipient.status)).length;
+        const failed = uniqueRecipients.filter((recipient) => FAILED_EMAIL_STATUSES.has(recipient.status)).length;
+        const total = uniqueRecipients.length;
+
+        setQueuedTotal(total);
+        setSentCount(successful);
+        setFailedCount(failed);
+        const pending = uniqueRecipients.filter((recipient) => ['Pending', 'Queued'].includes(recipient.status)).length;
+        const processing = uniqueRecipients.filter((recipient) => recipient.status === 'Processing').length;
+        const retrying = uniqueRecipients.filter((recipient) => recipient.status === 'Retrying').length;
+        const deferred = uniqueRecipients.filter((recipient) => recipient.status === 'Deferred').length;
+        setRemainingCount(pending + processing + retrying + deferred);
+        setLiveActivities((previous) => upsertEmailActivities(previous, uniqueRecipients));
+        setJobMetrics({
+          status: job.status,
+          operationState: getOperationState(job),
+          pending: uniqueRecipients.filter((recipient) => ['Pending', 'Queued'].includes(recipient.status)).length,
+          processing: uniqueRecipients.filter((recipient) => recipient.status === 'Processing').length,
+          retrying: uniqueRecipients.filter((recipient) => recipient.status === 'Retrying').length,
+          deferred: uniqueRecipients.filter((recipient) => recipient.status === 'Deferred').length,
+          uncertain: uniqueRecipients.filter((recipient) => ['Unknown', 'Uncertain'].includes(recipient.status)).length,
+          cancelled: uniqueRecipients.filter((recipient) => recipient.status === 'Cancelled').length,
+          configuredThreads: job.configuredThreads || 1,
+          activeThreads: (job.workers || []).filter((worker) => ['Active', 'Processing'].includes(worker.status)).length,
+          currentConnections: job.currentConnections || 0,
+          maxConcurrentConnections: job.maxConcurrentConnections || 1,
+          workers: job.workers || [],
+          averageProcessingMs: job.averageProcessingMs || 0,
+          totalProcessingMs: job.totalProcessingMs || 0,
+          smtpSendMsTotal: job.smtpSendMsTotal || 0,
+          queueWaitMs: job.queueWaitMs || 0,
+          totalProcessed: job.processedCount || 0,
+          startedAt: job.startedAt || job.createdAt,
+          lastSubmissionAt: job.lastSubmissionAt || null,
+          recipientTimestamps: uniqueRecipients.map((recipient) => recipient.processedAt).filter(Boolean),
+        });
+
+        if (['Completed', 'Failed', 'Cancelled', 'Partially Cancelled'].includes(job.status)) {
+          fetchLogs(emailPageRef.current, emailLimitRef.current);
+          sendInFlightRef.current = false;
+          setCurrentJobId(null);
+        }
+      } catch (error) {
+        console.warn('[EmailDashboard] Failed to refresh sending job progress:', error?.message || error);
+      } finally {
+        polling = false;
+      }
+    };
+
+    pollJob();
+    const timer = setInterval(pollJob, 3000);
+    return () => {
+      stopped = true;
+      clearInterval(timer);
+    };
+  }, [currentJobId]);
+
+  const controlSendingJob = async (action, jobId) => {
+    const response = await axios.post(`/composition/sending-jobs/${jobId}/${action}`);
+    const job = response.data?.job;
+    if (job) {
+      setJobMetrics((previous) => ({
+        ...previous,
+        status: job.status,
+        operationState: job.operationState || job.status,
+      }));
+    }
+    return job;
+  };
 
   useEffect(() => {
     emailPageRef.current = emailPage;
@@ -229,28 +388,41 @@ export default function EmailDashboard() {
   };
 
   const handleSend = async (emailData) => {
+    if (sendInFlightRef.current) {
+      toast.error('A send is already in progress. Please wait for it to finish or stop it first.');
+      return { success: false, cancelled: false, error: 'A send is already in progress.' };
+    }
+
+    sendInFlightRef.current = true;
+    let backgroundJobQueued = false;
+
     try {
-      // CRITICAL: Log incoming emailData with complete attachment details
-      console.log('[EmailDashboard] handleSend() ENTRY - emailData Details:', {
-        to: emailData.to,
-        subject: emailData.subject,
-        bodyPlainText: emailData.bodyPlainText || 'EMPTY/AUTO-GENERATED',
-        bodyPlainTextLength: emailData.bodyPlainText?.length || 0,
-        ctaText: emailData.ctaText || 'NOT PROVIDED',
-        ctaLink: emailData.ctaLink || 'NOT PROVIDED',
-        attachmentsType: typeof emailData.attachments,
-        attachmentsIsArray: Array.isArray(emailData.attachments),
-        attachmentsValue: emailData.attachments,
-        attachmentsLength: emailData.attachments?.length || 0,
-      });
-      
       // Validate attachments before processing
       if (emailData.attachments && typeof emailData.attachments !== 'object') {
-        console.error('[EmailDashboard] CRITICAL ERROR: attachments is not an object:', typeof emailData.attachments, emailData.attachments);
         throw new Error('Invalid attachments format');
       }
       
+      const attachmentsArray = safeConvertToArray(emailData.attachments);
+      const submissionFingerprint = JSON.stringify({
+        to: emailData.to,
+        bcc: emailData.bcc,
+        replyTo: emailData.replyTo,
+        subject: emailData.subject,
+        body: emailData.body,
+        bodyPlainText: emailData.bodyPlainText,
+        ctaText: emailData.ctaText,
+        ctaLink: emailData.ctaLink,
+        attachments: attachmentsArray.map((file) => [file.name, file.size, file.lastModified]),
+      });
+      if (sendIdempotencyRef.current?.fingerprint !== submissionFingerprint) {
+        sendIdempotencyRef.current = {
+          fingerprint: submissionFingerprint,
+          key: `${Date.now()}-${Math.random().toString(36).slice(2)}`,
+        };
+      }
+
       const formData = new FormData();
+      formData.append('idempotencyKey', sendIdempotencyRef.current.key);
       // Convert arrays to comma-separated strings for FormData
       formData.append('to', Array.isArray(emailData.to) ? emailData.to.join(',') : emailData.to);
       formData.append('bcc', Array.isArray(emailData.bcc) ? emailData.bcc.join(',') : emailData.bcc);
@@ -265,11 +437,14 @@ export default function EmailDashboard() {
       formData.append('htmlMarginBottom', emailData.htmlMarginBottom || 16);
       formData.append('fromName', emailData.fromName || '');
       formData.append('fromEmail', emailData.fromEmail || '');
-      
-      console.log('[EmailDashboard] FormData appended - Full Details:');
-      console.log('[EmailDashboard]   bodyPlainText:', formData.get('bodyPlainText') || 'EMPTY');
-      console.log('[EmailDashboard]   ctaText:', formData.get('ctaText') || 'NOT PROVIDED');
-      console.log('[EmailDashboard]   ctaLink:', formData.get('ctaLink') || 'NOT PROVIDED');
+      formData.append('fromNameSelectionMode', emailData.fromNameSelectionMode || 'Manual');
+      formData.append('fromEmailSelectionMode', 'Manual');
+      if (emailData.analysis) {
+        const analysisPayload = typeof emailData.analysis === 'string'
+          ? emailData.analysis
+          : JSON.stringify(emailData.analysis);
+        formData.append('analysis', analysisPayload);
+      }
       
       // Append bodyImage if present
       if (emailData.bodyImage) {
@@ -277,61 +452,29 @@ export default function EmailDashboard() {
       }
       
       // Safely handle attachments with comprehensive error handling
-      let attachmentsArray = [];
       try {
-        // Use safe conversion helper
-        attachmentsArray = safeConvertToArray(emailData.attachments);
-        
         if (attachmentsArray.length > 0) {
-          console.log('[EmailDashboard] Processing attachments - count:', attachmentsArray.length);
-          console.log('[EmailDashboard] Attachments converted successfully:', attachmentsArray.map(a => ({ name: a.name, size: a.size })));
-          
           attachmentsArray.forEach((file, idx) => {
             if (!file || !file.name) {
-              console.warn(`[EmailDashboard] ⚠️ Attachment ${idx} is invalid:`, file);
+              console.warn(`[EmailDashboard] Skipping invalid attachment at index ${idx}`);
               return;
             }
-            console.log(`[EmailDashboard] Appending attachment ${idx}:`, { name: file.name, size: file.size, type: file.type });
             formData.append('attachments', file);
           });
-          console.log(`[EmailDashboard] ✅ Successfully appended ${attachmentsArray.length} attachments`);
-        } else {
-          console.log('[EmailDashboard] No attachments to process');
         }
       } catch (attachmentError) {
-        console.error('[EmailDashboard] ❌ ERROR processing attachments:', {
-          message: attachmentError.message,
-          stack: attachmentError.stack,
-          attachmentsType: typeof emailData.attachments,
-          attachmentsValue: emailData.attachments,
-        });
         throw new Error(`Failed to process attachments: ${attachmentError.message}`);
       }
-      
-      console.log('[Email Send] FormData contents - FULL DETAILS:', {
-        to: formData.get('to'),
-        bcc: formData.get('bcc'),
-        subject: formData.get('subject'),
-        body: formData.get('body')?.substring(0, 50) || 'EMPTY',
-        bodyPlainText: formData.get('bodyPlainText') || 'EMPTY/AUTO-GENERATED',
-        bodyPlainTextLength: formData.get('bodyPlainText')?.length || 0,
-        ctaText: formData.get('ctaText') || 'NOT PROVIDED',
-        ctaLink: formData.get('ctaLink') || 'NOT PROVIDED',
-        hasBodyImage: !!formData.get('bodyImage'),
-        attachmentFiles: attachmentsArray.map(f => ({ name: f.name, size: f.size }))
-      });
 
       // Fetch real public IP for IP validation
-      console.log('[Email Send] Fetching public IP for validation...');
       let clientPublicIP;
       try {
-        clientPublicIP = await getPublicIP();
+        clientPublicIP = await getPublicIP({ forceRefresh: true });
       } catch (ipError) {
         console.error('[Email Send] Failed to fetch public IP:', ipError);
         toast.error('Unable to verify your IP address. Please check your internet connection and try again.');
         return;
       }
-      console.log('[Email Send] Detected user public IP:', clientPublicIP);
 
       // ✅ CRITICAL: When sending FormData, DO NOT set Content-Type header
       // Let axios/browser automatically set it with the correct multipart/form-data boundary
@@ -339,9 +482,34 @@ export default function EmailDashboard() {
       const response = await axios.post('/email/send', formData, {
         headers: {
           'x-user-public-ip': clientPublicIP  // Backend expects this header for IP validation
-        }
+        },
+        timeout: 30000,
       });
-      console.log('[Email Send] Response:', response.data);
+      if (response.data.jobId) {
+        backgroundJobQueued = true;
+        sendIdempotencyRef.current = null;
+        setCurrentJobId(response.data.jobId);
+        const operationState = response.data.operationState === 'Ready'
+          ? (['Completed', 'Failed', 'Cancelled', 'Partially Cancelled'].includes(response.data.status) ? response.data.status : 'Sending')
+          : response.data.operationState || 'Sending';
+        const total = response.data.total || 0;
+        setJobMetrics({
+          status: response.data.status || 'Queued',
+          operationState,
+          pending: total,
+          processing: 0,
+          retrying: 0,
+          deferred: 0,
+          uncertain: 0,
+          cancelled: 0,
+        });
+        setLiveActivities([]);
+        setQueuedTotal(response.data.total || 0);
+        setSentCount(0);
+        setFailedCount(0);
+        setRemainingCount(response.data.total || 0);
+      }
+      if (!response.data.jobId) sendIdempotencyRef.current = null;
       
       if (response.data.summary) {
         const { total, successful, failed } = response.data.summary;
@@ -365,19 +533,41 @@ export default function EmailDashboard() {
       fetchLogs(emailPage, emailLimit);
       return response.data;
     } catch (error) {
+      if (error?.code !== 'ECONNABORTED' && !/timeout|network error/i.test(error?.message || '')) {
+        sendIdempotencyRef.current = null;
+      }
       const respData = error?.response?.data;
       const status = error?.response?.status;
       let readable = error?.message || 'Unknown error';
-      try {
-        if (respData) {
-          readable = typeof respData === 'string' ? respData : JSON.stringify(respData);
+
+      if (respData) {
+        if (typeof respData === 'string') {
+          readable = respData;
+        } else if (typeof respData === 'object' && respData !== null) {
+          if (typeof respData.error === 'string' && respData.error.trim().length > 0) {
+            readable = respData.error;
+          } else if (typeof respData.message === 'string' && respData.message.trim().length > 0) {
+            readable = respData.message;
+          } else {
+            readable = 'The server returned an error while sending your message. Please check the logs and try again.';
+          }
         }
-      } catch (e) {
-        // ignore stringify errors
       }
+
+      if (error?.code === 'ECONNABORTED' || /timeout/i.test(readable)) {
+        readable = 'The email send request took longer than expected and timed out. Your message may still have been delivered. Please check the send logs or try again if it did not arrive.';
+      }
+
       console.error('[Email Send] Full Error Details - status:', status, 'data:', respData, 'message:', error?.message);
-      // Throw a readable Error so EmailCompose can display it
+
+      if (respData && typeof respData === 'object' && (respData.error || respData.message || respData.detectedIp || respData.authorizedIps || respData.allowedIps || respData.reason)) {
+        // Preserve structured backend response so UI can render IP authorization details
+        return respData;
+      }
+      // Throw a readable Error so EmailCompose can display it for non-API failures
       throw new Error(readable);
+    } finally {
+      if (!backgroundJobQueued) sendInFlightRef.current = false;
     }
   };
 
@@ -387,12 +577,22 @@ export default function EmailDashboard() {
     const smtp = provider === 'smtp' ? form.smtp : null;
     const aws = provider === 'aws' ? form.aws : null;
     const resend = provider === 'resend' ? form.resend : null;
+    const subjectMode = form.subjectMode || 'Manual';
 
-    console.log('[EmailDashboard] handleSaveSettings called, provider=', provider, { smtp, aws, resend });
+    console.log('[EmailDashboard] handleSaveSettings called, provider=', provider, { smtp, aws, resend, subjectMode });
 
     try {
       console.log('[EmailDashboard] Saving settings to backend...');
-      const res = await axios.post('/email/settings', { provider, smtp, aws, resend, fromEmail: form.fromEmail }, { timeout: 20000 });
+      const res = await axios.post('/email/settings', {
+        provider,
+        smtp,
+        aws,
+        resend,
+        fromEmail: form.fromEmail,
+        subjectMode,
+        fromNameSelectionMode: form.fromNameSelectionMode || 'Manual',
+        fromEmailSelectionMode: 'Manual',
+      }, { timeout: 20000 });
       console.log('[EmailDashboard] Save settings response:', res.data);
       // Optimistically update local settings so UI reflects new values immediately
       setSettings(res.data.settings);
@@ -443,6 +643,30 @@ export default function EmailDashboard() {
     return pages;
   };
 
+  const metricWorkers = jobMetrics?.workers || [];
+  const metricStartedAt = jobMetrics?.startedAt ? new Date(jobMetrics.startedAt).getTime() : 0;
+  const metricElapsedMs = metricStartedAt ? Math.max(1, Date.now() - metricStartedAt) : 0;
+  const metricProcessed = jobMetrics?.totalProcessed ?? (
+    sentCount + failedCount + (jobMetrics?.uncertain || 0) + (jobMetrics?.cancelled || 0)
+  );
+  const averageSpeedPerMinute = metricElapsedMs ? (metricProcessed * 60000) / metricElapsedMs : 0;
+  const recentProcessed = (jobMetrics?.recipientTimestamps || []).filter((timestamp) => {
+    const time = new Date(timestamp).getTime();
+    return Number.isFinite(time) && Date.now() - time <= 60000;
+  }).length;
+  const idleThreadCount = metricWorkers.filter((worker) => worker.status === 'Idle').length;
+  const waitingThreadCount = metricWorkers.filter((worker) => worker.status === 'Waiting').length;
+  const completedThreadCount = metricWorkers.filter((worker) => worker.status === 'Completed').length;
+  const failedThreadCount = metricWorkers.filter((worker) => worker.status === 'Failed').length;
+  const smtpSendingSettings = (settings?.smtp || []).find((config) => config.enabled !== false) || {};
+  const configuredDelayMs = smtpSendingSettings.sendingDelayEnabled
+    ? Number(smtpSendingSettings.randomizedDelayEnabled ? smtpSendingSettings.minimumDelay : smtpSendingSettings.sendingDelay) *
+      (smtpSendingSettings.sendingDelayUnit === 'milliseconds' ? 1 : 1000)
+    : 0;
+  const nextEligibleAt = jobMetrics?.lastSubmissionAt && configuredDelayMs
+    ? new Date(new Date(jobMetrics.lastSubmissionAt).getTime() + configuredDelayMs)
+    : null;
+
   return (
     <div className="max-w-4xl mx-auto py-8">
       {showSettings ? (
@@ -455,8 +679,14 @@ export default function EmailDashboard() {
         <>
           <EmailCompose
             onSend={handleSend}
+            onJobControl={controlSendingJob}
             onOpenSettings={() => setShowSettings(true)}
+            activeJobId={currentJobId}
+            activeJobState={jobMetrics?.operationState}
+            activeJobSummary={{ total: queuedTotal, successful: sentCount, failed: failedCount }}
             fromEmailDefault={settings?.fromEmail || ''}
+            subjectMode={settings?.subjectMode || 'Manual'}
+            fromNameSelectionMode={settings?.fromNameSelectionMode || settings?.fromEmailSelectionMode || 'Manual'}
           />
           
           {/* Live sending progress */}
@@ -464,7 +694,9 @@ export default function EmailDashboard() {
             <div className="mt-6 p-4 bg-gray-50 border rounded">
               <div className="flex items-center justify-between mb-2">
                 <div className="text-sm font-semibold">Live Sending Progress</div>
-                <div className="text-sm text-gray-600">{sentCount}/{queuedTotal} sent</div>
+                <div className="text-sm text-gray-600">
+                  {jobMetrics?.operationState || 'Ready'} · {sentCount}/{queuedTotal} accepted
+                </div>
               </div>
               <div className="w-full bg-gray-200 h-3 rounded overflow-hidden">
                 <div
@@ -474,20 +706,55 @@ export default function EmailDashboard() {
               </div>
               <div className="flex items-center justify-between text-xs text-gray-600 mt-2">
                 <div>Total: {queuedTotal}</div>
-                <div>Sent: {sentCount}</div>
+                <div>Accepted: {sentCount}</div>
                 <div>Failed: {failedCount}</div>
-                <div>Remaining: {remainingCount}</div>
+                <div>Pending: {jobMetrics?.pending ?? remainingCount}</div>
+                <div>Processing: {jobMetrics?.processing || 0}</div>
+                <div>Retrying: {jobMetrics?.retrying || 0}</div>
+                <div>Deferred: {jobMetrics?.deferred || 0}</div>
+                <div>Uncertain: {jobMetrics?.uncertain || 0}</div>
+                <div>Cancelled: {jobMetrics?.cancelled || 0}</div>
               </div>
+              <div className="mt-3 grid grid-cols-2 gap-2 text-xs text-gray-700 md:grid-cols-3">
+                <div>Threads: {jobMetrics?.configuredThreads || 1} configured / {jobMetrics?.activeThreads || 0} active / {idleThreadCount} idle / {waitingThreadCount} waiting / {completedThreadCount} completed / {failedThreadCount} errors</div>
+                <div>Active SMTP send slots: {jobMetrics?.currentConnections || 0} / {jobMetrics?.maxConcurrentConnections || 1}</div>
+                <div>Processed: {metricProcessed}</div>
+                <div>Current speed: {recentProcessed} emails/min</div>
+                <div>Average speed: {averageSpeedPerMinute.toFixed(1)} emails/min</div>
+                <div>Processing time: {((jobMetrics?.totalProcessingMs || 0) / 1000).toFixed(1)} seconds</div>
+                <div>SMTP submission time: {((jobMetrics?.smtpSendMsTotal || 0) / 1000).toFixed(1)} seconds</div>
+                <div>Queue wait: {((jobMetrics?.queueWaitMs || 0) / 1000).toFixed(1)} seconds</div>
+                <div>Retry attempts: {jobMetrics?.retryCount || 0}</div>
+                <div>Configured delay: {configuredDelayMs ? `${(configuredDelayMs / 1000).toFixed(1)} seconds` : 'Disabled'}</div>
+                <div>Next eligible submission: {nextEligibleAt ? nextEligibleAt.toLocaleTimeString() : 'Not scheduled'}</div>
+              </div>
+              {metricWorkers.length > 0 && (
+                <div className="mt-3 text-xs">
+                  <div className="font-semibold">Thread monitor</div>
+                  <ul className="mt-1 max-h-24 overflow-y-auto">
+                    {metricWorkers.map((worker, index) => (
+                      <li key={worker.workerId || index}>
+                        Thread {index + 1}: {worker.status || 'Idle'}
+                        {worker.recipient ? ` — ${worker.recipient}` : ''}
+                        {Number.isFinite(worker.processedCount) ? ` (${worker.processedCount} processed)` : ''}
+                        {worker.error ? ` — ${worker.error}` : ''}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
               {liveActivities.length > 0 && (
                 <div className="mt-3 text-xs">
                   <div className="font-semibold">Recent activity</div>
                   <ul className="list-disc ml-5 mt-1 max-h-32 overflow-y-auto">
-                    {liveActivities.map((act, i) => (
-                      <li key={i} className={`${act.success === false ? 'text-red-600' : 'text-gray-800'}`}>
+                    {liveActivities.map((act) => (
+                      <li key={act.email} className={`${act.status === 'Failed' ? 'text-red-600' : act.status === 'Processing' ? 'text-blue-700' : 'text-gray-800'}`}>
                         <span className="font-medium">{act.email}</span>
                         {act.subject ? <span className="mx-1">— {act.subject.length > 60 ? act.subject.substring(0, 57) + '...' : act.subject}</span> : null}
                         <span className="ml-2 text-xs text-gray-500">{act.sentAt ? new Date(act.sentAt).toLocaleTimeString() : ''}</span>
-                        <span className="ml-2">{act.success === false ? `failed: ${act.error || 'error'}` : 'sent'}</span>
+                        <span className="ml-2">
+                          {act.status === 'Failed' ? `Failed: ${act.error || 'error'}` : act.status === 'Sent' ? 'Sent' : act.status}
+                        </span>
                       </li>
                     ))}
                   </ul>
@@ -496,8 +763,8 @@ export default function EmailDashboard() {
             </div>
           )}
           <div className="mt-10">
-            <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between mb-4">
-              <div className="flex flex-wrap gap-2 items-center">
+            <div className="flex items-center justify-between mb-4">
+              <div className="flex items-center gap-2">
                 <button
                   type="button"
                   onClick={() => setLogTab('email')}
@@ -515,79 +782,87 @@ export default function EmailDashboard() {
               </div>
               <button
                 onClick={activeLogTab === 'smtp' ? handleClearSmtpLogs : handleClearLogs}
-                className="w-full sm:w-auto bg-red-500 text-white px-3 py-2 rounded text-sm"
+                className="bg-red-500 text-white px-3 py-1 rounded text-sm"
               >
                 Clear
               </button>
             </div>
-            <div className="overflow-x-auto">
+            <div className="overflow-x-auto border border-gray-200 rounded-lg">
               {activeLogTab === 'email' ? (
                 loadingLogs ? (
-                  <div>Loading email logs...</div>
+                  <div className="p-6 text-center text-gray-600">Loading email logs...</div>
                 ) : (
                   <>
-                    <table className="min-w-full bg-white border">
-                    <thead>
+                    <table className="w-full bg-white text-sm sm:text-base">
+                    <thead className="bg-gray-100 border-b border-gray-300">
                       <tr>
-                        <th className="px-4 py-2 border">To</th>
-                        <th className="px-4 py-2 border">BCC</th>
-                        <th className="px-4 py-2 border">Subject</th>
-                        <th className="px-4 py-2 border">Date</th>
-                        <th className="px-4 py-2 border">SMTP</th>
-                        <th className="px-4 py-2 border">Status</th>
-                        <th className="px-4 py-2 border">Error</th>
+                        <th className="px-3 sm:px-4 py-3 text-left font-semibold text-gray-900">To</th>
+                        <th className="px-3 sm:px-4 py-3 text-left font-semibold text-gray-900">BCC</th>
+                        <th className="px-3 sm:px-4 py-3 text-left font-semibold text-gray-900">Subject</th>
+                        <th className="px-3 sm:px-4 py-3 text-left font-semibold text-gray-900">Date</th>
+                        <th className="px-3 sm:px-4 py-3 text-left font-semibold text-gray-900">SMTP</th>
+                        <th className="px-3 sm:px-4 py-3 text-left font-semibold text-gray-900">Status</th>
+                        <th className="px-3 sm:px-4 py-3 text-left font-semibold text-gray-900">Error</th>
                       </tr>
                     </thead>
                     <tbody>
                       {logs.length === 0 ? (
                         <tr>
-                          <td colSpan={7} className="text-center py-4 text-gray-500">No emails sent yet.</td>
+                          <td colSpan={7} className="text-center py-6 text-gray-500 text-sm">No emails sent yet.</td>
                         </tr>
                       ) : (
                         logs.map((log, idx) => (
-                          <tr key={idx}>
-                            <td className="px-4 py-2 border">{(log.to || []).join(', ')}</td>
-                            <td className="px-4 py-2 border">{(log.bcc || []).join(', ')}</td>
-                            <td className="px-4 py-2 border">{log.subject}</td>
-                            <td className="px-4 py-2 border">{new Date(log.sentAt).toLocaleString()}</td>
-                            <td className="px-4 py-2 border">{log.smtpUsed || '—'}</td>
-                            <td className={`px-4 py-2 border font-semibold ${log.status === 'Success' ? 'text-green-600' : 'text-red-600'}`}>{log.status}</td>
-                            <td className="px-4 py-2 border text-red-500">{log.error}</td>
+                          <tr key={idx} className="border-b border-gray-200 hover:bg-gray-50 transition">
+                            <td className="px-3 sm:px-4 py-3 text-gray-900 font-medium text-xs sm:text-sm">{(log.to || []).join(', ')}</td>
+                            <td className="px-3 sm:px-4 py-3 text-gray-700 text-xs sm:text-sm">{(log.bcc || []).join(', ')}</td>
+                            <td className="px-3 sm:px-4 py-3 text-gray-700 text-xs sm:text-sm max-w-xs truncate">{log.subject}</td>
+                            <td className="px-3 sm:px-4 py-3 text-gray-700 text-xs sm:text-sm">{new Date(log.sentAt).toLocaleString()}</td>
+                            <td className="px-3 sm:px-4 py-3 text-gray-700 text-xs sm:text-sm">{log.smtpUsed || '—'}</td>
+                            <td className={`px-3 sm:px-4 py-3 font-semibold text-xs sm:text-sm ${log.status === 'Success' ? 'text-green-600' : 'text-red-600'}`}>{log.status}</td>
+                            <td className="px-3 sm:px-4 py-3 text-red-500 text-xs sm:text-sm max-w-xs truncate">{log.error}</td>
                           </tr>
                         ))
                       )}
                     </tbody>
                   </table>
-                  <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between mt-3">
-                    <div className="text-sm text-gray-600">
-                      Showing {logs.length} of {emailPagination.total || 0} email activity entries
+                  <div className="bg-gray-50 border-t border-gray-200 p-3 sm:p-4 space-y-3 sm:space-y-0">
+                    <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+                      <div className="text-xs sm:text-sm text-gray-600">
+                        Showing <span className="font-semibold">{logs.length}</span> of <span className="font-semibold">{emailPagination.total || 0}</span> entries
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2 text-xs sm:text-sm">
+                        <label className="text-gray-700 font-medium">Rows:</label>
+                        <select
+                          value={emailLimit}
+                          onChange={(e) => {
+                            setEmailLimit(Number(e.target.value));
+                            setEmailPage(1);
+                          }}
+                          className="border border-gray-300 rounded px-2 py-1 bg-white text-gray-900"
+                        >
+                          {[10, 25, 50, 100].map((size) => (
+                            <option key={size} value={size}>{size}</option>
+                          ))}
+                        </select>
+                      </div>
                     </div>
-                    <div className="flex flex-wrap items-center gap-2">
-                      <label className="text-sm text-gray-700">Rows:</label>
-                      <select
-                        value={emailLimit}
-                        onChange={(e) => {
-                          setEmailLimit(Number(e.target.value));
-                          setEmailPage(1);
-                        }}
-                        className="border rounded px-2 py-1 text-sm"
-                      >
-                        {[10, 25, 50, 100].map((size) => (
-                          <option key={size} value={size}>{size}</option>
-                        ))}
-                      </select>
+                    <div className="flex flex-wrap items-center justify-center sm:justify-end gap-1 sm:gap-2">
                       <button
                         onClick={() => setEmailPage(Math.max(1, emailPage - 1))}
                         disabled={emailPage === 1}
-                        className="px-3 py-1 rounded bg-gray-100 text-sm disabled:opacity-50"
+                        className="px-2 sm:px-3 py-2 rounded bg-gray-200 text-gray-900 text-xs sm:text-sm disabled:opacity-50 disabled:cursor-not-allowed hover:bg-gray-300 transition"
                       >
-                        Previous
+                        ← Prev
                       </button>
                       {buildPageNumbers(emailPage, emailPagination.totalPages || 1).map((page) => (
                         <button
                           key={page}
                           onClick={() => setEmailPage(page)}
-                          className={`px-3 py-1 rounded text-sm ${page === emailPage ? 'bg-black text-white' : 'bg-gray-100 text-gray-700'}`}
+                          className={`px-2 sm:px-3 py-2 rounded text-xs sm:text-sm font-medium transition ${
+                            page === emailPage 
+                              ? 'bg-black text-white' 
+                              : 'bg-gray-200 text-gray-900 hover:bg-gray-300'
+                          }`}
                         >
                           {page}
                         </button>
@@ -595,9 +870,9 @@ export default function EmailDashboard() {
                       <button
                         onClick={() => setEmailPage(Math.min(emailPagination.totalPages || 1, emailPage + 1))}
                         disabled={emailPage >= (emailPagination.totalPages || 1)}
-                        className="px-3 py-1 rounded bg-gray-100 text-sm disabled:opacity-50"
+                        className="px-2 sm:px-3 py-2 rounded bg-gray-200 text-gray-900 text-xs sm:text-sm disabled:opacity-50 disabled:cursor-not-allowed hover:bg-gray-300 transition"
                       >
-                        Next
+                        Next →
                       </button>
                     </div>
                   </div>
@@ -605,69 +880,77 @@ export default function EmailDashboard() {
                 )
               ) : (
                 loadingSmtpLogs ? (
-                  <div>Loading SMTP logs...</div>
+                  <div className="p-6 text-center text-gray-600">Loading SMTP logs...</div>
                 ) : (
                   <>
-                    <table className="min-w-full bg-white border">
-                    <thead>
+                    <table className="w-full bg-white text-sm sm:text-base">
+                    <thead className="bg-gray-100 border-b border-gray-300">
                       <tr>
-                        <th className="px-4 py-2 border">Date</th>
-                        <th className="px-4 py-2 border">Action</th>
-                        <th className="px-4 py-2 border">SMTP Config</th>
-                        <th className="px-4 py-2 border">Host</th>
-                        <th className="px-4 py-2 border">Recipients</th>
-                        <th className="px-4 py-2 border">Error</th>
+                        <th className="px-3 sm:px-4 py-3 text-left font-semibold text-gray-900">Date</th>
+                        <th className="px-3 sm:px-4 py-3 text-left font-semibold text-gray-900">Action</th>
+                        <th className="px-3 sm:px-4 py-3 text-left font-semibold text-gray-900">SMTP</th>
+                        <th className="px-3 sm:px-4 py-3 text-left font-semibold text-gray-900">Host</th>
+                        <th className="px-3 sm:px-4 py-3 text-left font-semibold text-gray-900">Recipients</th>
+                        <th className="px-3 sm:px-4 py-3 text-left font-semibold text-gray-900">Error</th>
                       </tr>
                     </thead>
                     <tbody>
                       {smtpLogs.length === 0 ? (
                         <tr>
-                          <td colSpan={6} className="text-center py-4 text-gray-500">No SMTP failover logs yet.</td>
+                          <td colSpan={6} className="text-center py-6 text-gray-500 text-sm">No SMTP failover logs yet.</td>
                         </tr>
                       ) : (
                         smtpLogs.map((log, idx) => (
-                          <tr key={idx}>
-                            <td className="px-4 py-2 border">{new Date(log.createdAt).toLocaleString()}</td>
-                            <td className="px-4 py-2 border">{log.action}</td>
-                            <td className="px-4 py-2 border">{log.smtpName || '—'}</td>
-                            <td className="px-4 py-2 border">{log.smtpHost ? `${log.smtpHost}:${log.smtpPort}` : '—'}</td>
-                            <td className="px-4 py-2 border">{log.recipientCount || 0}</td>
-                            <td className="px-4 py-2 border text-red-500">{log.error}</td>
+                          <tr key={idx} className="border-b border-gray-200 hover:bg-gray-50 transition">
+                            <td className="px-3 sm:px-4 py-3 text-gray-700 text-xs sm:text-sm">{new Date(log.createdAt).toLocaleString()}</td>
+                            <td className="px-3 sm:px-4 py-3 text-gray-700 text-xs sm:text-sm">{log.action}</td>
+                            <td className="px-3 sm:px-4 py-3 text-gray-700 text-xs sm:text-sm">{log.smtpName || '—'}</td>
+                            <td className="px-3 sm:px-4 py-3 text-gray-700 text-xs sm:text-sm">{log.smtpHost ? `${log.smtpHost}:${log.smtpPort}` : '—'}</td>
+                            <td className="px-3 sm:px-4 py-3 text-gray-700 text-xs sm:text-sm">{log.recipientCount || 0}</td>
+                            <td className="px-3 sm:px-4 py-3 text-red-500 text-xs sm:text-sm max-w-xs truncate">{log.error}</td>
                           </tr>
                         ))
                       )}
                     </tbody>
                   </table>
-                  <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between mt-3">
-                    <div className="text-sm text-gray-600">
-                      Showing {smtpLogs.length} of {smtpPagination.total || 0} SMTP activity entries
+                  <div className="bg-gray-50 border-t border-gray-200 p-3 sm:p-4 space-y-3 sm:space-y-0">
+                    <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+                      <div className="text-xs sm:text-sm text-gray-600">
+                        Showing <span className="font-semibold">{smtpLogs.length}</span> of <span className="font-semibold">{smtpPagination.total || 0}</span> entries
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2 text-xs sm:text-sm">
+                        <label className="text-gray-700 font-medium">Rows:</label>
+                        <select
+                          value={smtpLimit}
+                          onChange={(e) => {
+                            setSmtpLimit(Number(e.target.value));
+                            setSmtpPage(1);
+                          }}
+                          className="border border-gray-300 rounded px-2 py-1 bg-white text-gray-900"
+                        >
+                          {[10, 25, 50, 100].map((size) => (
+                            <option key={size} value={size}>{size}</option>
+                          ))}
+                        </select>
+                      </div>
                     </div>
-                    <div className="flex flex-wrap items-center gap-2">
-                      <label className="text-sm text-gray-700">Rows:</label>
-                      <select
-                        value={smtpLimit}
-                        onChange={(e) => {
-                          setSmtpLimit(Number(e.target.value));
-                          setSmtpPage(1);
-                        }}
-                        className="border rounded px-2 py-1 text-sm"
-                      >
-                        {[10, 25, 50, 100].map((size) => (
-                          <option key={size} value={size}>{size}</option>
-                        ))}
-                      </select>
+                    <div className="flex flex-wrap items-center justify-center sm:justify-end gap-1 sm:gap-2">
                       <button
                         onClick={() => setSmtpPage(Math.max(1, smtpPage - 1))}
                         disabled={smtpPage === 1}
-                        className="px-3 py-1 rounded bg-gray-100 text-sm disabled:opacity-50"
+                        className="px-2 sm:px-3 py-2 rounded bg-gray-200 text-gray-900 text-xs sm:text-sm disabled:opacity-50 disabled:cursor-not-allowed hover:bg-gray-300 transition"
                       >
-                        Previous
+                        ← Prev
                       </button>
                       {buildPageNumbers(smtpPage, smtpPagination.totalPages || 1).map((page) => (
                         <button
                           key={page}
                           onClick={() => setSmtpPage(page)}
-                          className={`px-3 py-1 rounded text-sm ${page === smtpPage ? 'bg-black text-white' : 'bg-gray-100 text-gray-700'}`}
+                          className={`px-2 sm:px-3 py-2 rounded text-xs sm:text-sm font-medium transition ${
+                            page === smtpPage 
+                              ? 'bg-black text-white' 
+                              : 'bg-gray-200 text-gray-900 hover:bg-gray-300'
+                          }`}
                         >
                           {page}
                         </button>
@@ -675,9 +958,9 @@ export default function EmailDashboard() {
                       <button
                         onClick={() => setSmtpPage(Math.min(smtpPagination.totalPages || 1, smtpPage + 1))}
                         disabled={smtpPage >= (smtpPagination.totalPages || 1)}
-                        className="px-3 py-1 rounded bg-gray-100 text-sm disabled:opacity-50"
+                        className="px-2 sm:px-3 py-2 rounded bg-gray-200 text-gray-900 text-xs sm:text-sm disabled:opacity-50 disabled:cursor-not-allowed hover:bg-gray-300 transition"
                       >
-                        Next
+                        Next →
                       </button>
                     </div>
                   </div>
