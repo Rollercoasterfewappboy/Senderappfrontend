@@ -22,6 +22,7 @@ async function streamFileInBatches(file, onBatch) {
     }
     return addresses.length;
   };
+
   if (typeof file.stream !== 'function') return deliver(await file.text());
 
   const reader = file.stream().getReader();
@@ -80,6 +81,7 @@ export default function EmailVerifierDashboard() {
   const [delayMs, setDelayMs] = useState(250);
   const [page, setPage] = useState(1);
   const [busy, setBusy] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
 
@@ -87,10 +89,12 @@ export default function EmailVerifierDashboard() {
     const response = await axios.get('/email-verifier/jobs');
     const loadedJobs = response.data.jobs || [];
     setJobs(loadedJobs);
-    setJob((current) => loadedJobs.find((item) => item._id === current?._id)
+    setJob((current) => loadedJobs.find((item) => item._id === current?._id && ACTIVE_STATES.has(item.status))
       || loadedJobs.find((item) => ACTIVE_STATES.has(item.status))
+      || loadedJobs.find((item) => item._id === current?._id)
       || loadedJobs[0]
       || null);
+    return loadedJobs;
   }, []);
 
   const loadResults = useCallback(async (jobId, resultPage = 1) => {
@@ -214,11 +218,54 @@ export default function EmailVerifierDashboard() {
       const started = response.data.job;
       setJob(started);
       setJobs((current) => [started, ...current.filter((item) => item._id !== started._id)]);
-      setNotice('Single-address verification started. Mailbox existence is not confirmed by passive checks.');
+      setNotice('Single-address verification started. Progress and results are saved automatically.');
     } catch (requestError) {
       setError(requestError.response?.data?.error || requestError.message || 'Unable to start single verification.');
     } finally {
       setBusy(false);
+    }
+  };
+
+  const reloadVerifier = async () => {
+    setRefreshing(true);
+    setError('');
+    setNotice('');
+    try {
+      const [licenseResponse, ipResult] = await Promise.all([
+        axios.get('/email-verifier/license'),
+        axios.get('/composition/sending-ip').catch(() => null),
+      ]);
+      setLicense(licenseResponse.data.license || null);
+      setLicenseActive(Boolean(licenseResponse.data.active));
+      setSendingIpStatus(ipResult?.data?.status || 'Unavailable');
+
+      if (!licenseResponse.data.active) {
+        setNotice('Verifier status refreshed. An active license is required to load verification history.');
+        return;
+      }
+
+      const loadedJobs = await loadJobs();
+      const selectedJob = loadedJobs.find((item) => ACTIVE_STATES.has(item.status))
+        || loadedJobs.find((item) => item._id === job?._id)
+        || loadedJobs[0]
+        || null;
+      let latestJob = selectedJob;
+      if (selectedJob?._id) {
+        const latestResponse = await axios.get(`/email-verifier/jobs/${selectedJob._id}`);
+        latestJob = latestResponse.data.job;
+        setJob(latestJob);
+        setJobs((current) => current.map((item) => item._id === latestJob._id ? latestJob : item));
+      } else {
+        setJob(null);
+      }
+      await loadResults(latestJob?._id, page);
+      setNotice(ipResult
+        ? 'Advanced Email Verifier refreshed from the latest saved data.'
+        : 'Verifier data refreshed; Sending IP status is currently unavailable.');
+    } catch (requestError) {
+      setError(requestError.response?.data?.error || requestError.message || 'Unable to reload verifier data.');
+    } finally {
+      setRefreshing(false);
     }
   };
 
@@ -328,28 +375,25 @@ export default function EmailVerifierDashboard() {
   const importedCount = Number.isFinite(job?.imported) ? job.imported : '—';
   const duplicatesRemoved = Number.isFinite(job?.duplicatesRemoved) ? job.duplicatesRemoved : '—';
   const active = Boolean(job && ACTIVE_STATES.has(job.status));
+  const remaining = Math.max(0, (job?.total || 0) - (job?.processed || 0));
 
   return (
     <div className="space-y-5">
       <header className="flex flex-wrap items-center justify-between gap-3">
         <div><p className="text-xs font-semibold uppercase tracking-wide text-blue-700">ADVANCED EMAIL VERIFIER</p><h2 className="text-2xl font-bold">Email verification</h2></div>
-        <div className="text-sm text-green-700">License active · {license?.licenseType || 'Lifetime'}</div>
-      </header>
-
-      <section className="rounded-xl border border-amber-300 bg-amber-50 p-4 text-sm text-amber-950">
-        <strong>Passive checks only.</strong> The verifier checks address syntax and DNS/MX records; it never opens SMTP connections, probes recipients, or sends messages. It cannot confirm mailbox existence or detect catch-all domains, so a working MX is reported as Unknown—not Valid.
-        <div className="mt-2 flex flex-wrap items-center gap-2">
-          <span>Existing Sending IP status: {sendingIpStatus}.</span>
-          <Link className="font-medium underline" to="/settings/sending-ip">Manage Sending IP</Link>
-          <span className="text-xs">The registered sending IP is not used for DNS lookups and does not guarantee mailbox verification.</span>
+        <div className="flex flex-wrap items-center gap-3">
+          <div className="text-sm text-green-700">License active · {license?.licenseType || 'Lifetime'}</div>
+          <button type="button" onClick={reloadVerifier} disabled={refreshing} className="rounded border px-3 py-2 text-sm disabled:opacity-50">
+            {refreshing ? 'Reloading…' : 'Reload Advanced Email Verifier'}
+          </button>
         </div>
-      </section>
+      </header>
 
       <section className="rounded-xl border bg-white p-4 shadow-sm">
         <h3 className="font-bold">Verification Diagnostics</h3>
-        <p className="mt-1 text-xs text-gray-600">No destination SMTP ports are probed. DNS continues independently of SMTP port access.</p>
+        <p className="mt-1 text-xs text-gray-600">Mailbox verification uses DNS evidence; SMTP recipient probing and message delivery are not performed.</p>
         <div className="mt-3 grid grid-cols-2 gap-2 text-sm sm:grid-cols-3 lg:grid-cols-4">
-          <div className="rounded bg-gray-50 p-2"><div className="text-xs text-gray-500">Authorized Sending IP</div><div>{sendingIpStatus}</div></div>
+          <div className="rounded bg-gray-50 p-2"><div className="text-xs text-gray-500">Authorized Sending IP</div><div>{sendingIpStatus} · <Link className="underline" to="/settings/sending-ip">Manage</Link></div></div>
           <div className="rounded bg-gray-50 p-2"><div className="text-xs text-gray-500">Outbound source IP</div><div>Not used / not verified</div></div>
           {[25, 465, 587, 2525].map((port) => <div key={port} className="rounded bg-gray-50 p-2"><div className="text-xs text-gray-500">Port {port}</div><div>Not Tested</div></div>)}
           <div className="rounded bg-gray-50 p-2"><div className="text-xs text-gray-500">DNS resolver</div><div>Queried per domain</div></div>
@@ -387,6 +431,7 @@ export default function EmailVerifierDashboard() {
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div><h3 className="font-bold">Verification progress and history</h3><p className="text-sm text-gray-600">{job?.filename || 'No verification selected'} · {job?.status || 'Idle'}</p></div>
           <div className="flex flex-wrap gap-2">
+            {job?.status === 'Pending' && job?.total > 0 && <button onClick={() => startJob(job)} disabled={busy} className="rounded border px-3 py-2 text-sm disabled:opacity-40">Start saved job</button>}
             {job?.status === 'Processing' && <button onClick={() => runAction('pause')} className="rounded border px-3 py-2 text-sm">Pause</button>}
             {['Paused', 'Failed'].includes(job?.status) && <button onClick={() => runAction('resume')} className="rounded border px-3 py-2 text-sm">Resume</button>}
             <button disabled={!active || busy} onClick={() => runAction('cancel')} className="rounded border border-red-300 px-3 py-2 text-sm text-red-700 disabled:opacity-40">Cancel</button>
@@ -403,7 +448,7 @@ export default function EmailVerifierDashboard() {
         <div className="mt-4 flex flex-wrap justify-between gap-2 text-sm"><span>{job?.processed || 0} / {job?.total || 0} processed</span><span>{progress}%</span></div>
         <div className="mt-2 h-2 overflow-hidden rounded bg-gray-200"><div className="h-full bg-green-600 transition-all" style={{ width: `${progress}%` }} /></div>
         <div className="mt-3 flex flex-wrap gap-x-5 gap-y-1 text-xs text-gray-600">
-          <span>Imported: {importedCount}</span><span>Duplicates removed: {duplicatesRemoved}</span><span>Unique to process: {job?.total || 0}</span>
+          <span>Imported: {importedCount}</span><span>Duplicates removed: {duplicatesRemoved}</span><span>Unique to process: {job?.total || 0}</span><span>Remaining: {remaining}</span>
         </div>
         <div className="mt-3 grid grid-cols-2 gap-2 text-sm sm:grid-cols-3 lg:grid-cols-6">
           {[['Unique to process', job?.total], ['Processed', job?.processed], ['Valid', job?.valid], ['Invalid', job?.invalid], ['Catch-All', job?.catchAll], ['Risky', job?.risky], ['Unknown', job?.unknown]].map(([label, count]) => <div key={label} className="rounded bg-gray-50 p-2"><div className="text-xs text-gray-500">{label}</div><div className="font-semibold">{count || 0}</div></div>)}

@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import axios from '../../utils/apiClient';
+import { getProviderExportFilename, getSorterExportUrl } from '../../utils/sorterExport';
 
 const EMAIL_PATTERN = /[A-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Z0-9](?:[A-Z0-9-]*[A-Z0-9])?(?:\.[A-Z0-9](?:[A-Z0-9-]*[A-Z0-9])?)+/gi;
 const ACTIVE_STATES = new Set(['Pending', 'Queued', 'Processing', 'Pause Requested', 'Cancellation Requested']);
@@ -76,6 +77,7 @@ function downloadBlob(blob, filename) {
 export default function EmailSorterDashboard() {
   const fileInputRef = useRef(null);
   const [providers, setProviders] = useState([]);
+  const [providerCounts, setProviderCounts] = useState({});
   const [license, setLicense] = useState(null);
   const [licenseActive, setLicenseActive] = useState(false);
   const [licenseKey, setLicenseKey] = useState('');
@@ -93,6 +95,16 @@ export default function EmailSorterDashboard() {
   const [selectedProvider, setSelectedProvider] = useState('');
   const [results, setResults] = useState([]);
   const [resultsPagination, setResultsPagination] = useState({ page: 1, total: 0, totalPages: 0 });
+  const [resultSearch, setResultSearch] = useState('');
+  const [resultStatus, setResultStatus] = useState('');
+  const [sortBy, setSortBy] = useState('originalEmail');
+  const [sortOrder, setSortOrder] = useState('asc');
+  const [selectedResultIds, setSelectedResultIds] = useState([]);
+  const [expandedResultId, setExpandedResultId] = useState('');
+  const [refreshing, setRefreshing] = useState(false);
+  const [exportDialogOpen, setExportDialogOpen] = useState(false);
+  const [exportFormat, setExportFormat] = useState('csv');
+  const [exporting, setExporting] = useState(false);
   const [cache, setCache] = useState([]);
   const [cacheSearch, setCacheSearch] = useState('');
   const [selectedCacheIds, setSelectedCacheIds] = useState([]);
@@ -119,6 +131,17 @@ export default function EmailSorterDashboard() {
       || null);
   }, []);
 
+  const loadProviderCounts = useCallback(async (jobId) => {
+    if (!jobId) {
+      setProviderCounts({});
+      return {};
+    }
+    const response = await axios.get(`/sorter/jobs/${jobId}/providers`);
+    const counts = Object.fromEntries((response.data.providers || []).map((item) => [item.name, item]));
+    setProviderCounts(counts);
+    return counts;
+  }, []);
+
   useEffect(() => {
     Promise.all([loadLicenseAndCatalog()])
       .catch((requestError) => setError(requestError.response?.data?.error || requestError.message || 'Unable to load Email Sorter.'));
@@ -130,14 +153,30 @@ export default function EmailSorterDashboard() {
   }, [licenseActive, loadJobs]);
 
   useEffect(() => {
+    if (!licenseActive || !job?._id) {
+      setProviderCounts({});
+      return;
+    }
+    loadProviderCounts(job._id).catch((requestError) => {
+      setError(requestError.response?.data?.error || requestError.message || 'Unable to load provider counts.');
+    });
+  }, [licenseActive, job?._id, loadProviderCounts]);
+
+  useEffect(() => {
     if (!job?._id || !ACTIVE_STATES.has(job.status)) return undefined;
     let stopped = false;
     const timer = setInterval(async () => {
       try {
         const response = await axios.get(`/sorter/jobs/${job._id}`);
         if (stopped) return;
-        setJob(response.data.job);
-        setJobs((current) => current.map((item) => item._id === job._id ? response.data.job : item));
+        const updatedJob = response.data.job;
+        setJob(updatedJob);
+        setJobs((current) => current.map((item) => item._id === job._id ? updatedJob : item));
+        if (!ACTIVE_STATES.has(updatedJob.status)) {
+          loadProviderCounts(job._id).catch((requestError) => {
+            if (!stopped) setError(requestError.response?.data?.error || requestError.message || 'Unable to refresh provider counts.');
+          });
+        }
       } catch (requestError) {
         if (!stopped) setError(requestError.response?.data?.error || requestError.message || 'Unable to refresh task progress.');
       }
@@ -146,7 +185,7 @@ export default function EmailSorterDashboard() {
       stopped = true;
       clearInterval(timer);
     };
-  }, [job?._id, job?.status]);
+  }, [job?._id, job?.status, loadProviderCounts]);
 
   const activateLicense = async (event) => {
     event.preventDefault();
@@ -259,8 +298,8 @@ export default function EmailSorterDashboard() {
     }
   };
 
-  const openProvider = async (provider, page = 1, zimbraOnly = false) => {
-    if (!job?._id) {
+  const openProvider = async (provider, page = 1, zimbraOnly = false, jobId = job?._id, queryOverrides = {}) => {
+    if (!jobId) {
       setError('Import an email list and start a task to view provider results.');
       return;
     }
@@ -271,24 +310,185 @@ export default function EmailSorterDashboard() {
       const params = new URLSearchParams({ page: String(page), limit: '100' });
       if (provider && !zimbraOnly) params.set('provider', provider);
       if (zimbraOnly) params.set('zimbra', 'true');
-      const response = await axios.get(`/sorter/jobs/${job._id}/results?${params.toString()}`);
+      const activeSearch = queryOverrides.search ?? resultSearch;
+      const activeStatus = queryOverrides.status ?? resultStatus;
+      const activeSortBy = queryOverrides.sortBy ?? sortBy;
+      const activeSortOrder = queryOverrides.sortOrder ?? sortOrder;
+      if (activeSearch.trim()) params.set('search', activeSearch.trim());
+      if (activeStatus) params.set('status', activeStatus);
+      params.set('sortBy', activeSortBy);
+      params.set('sortOrder', activeSortOrder);
+      const response = await axios.get(`/sorter/jobs/${jobId}/results?${params.toString()}`);
       setResults(response.data.results || []);
       setResultsPagination(response.data.pagination || { page: 1, total: 0, totalPages: 0 });
+      setSelectedResultIds([]);
+      setExpandedResultId('');
     } catch (requestError) {
       setError(requestError.response?.data?.error || requestError.message || 'Unable to load provider results.');
     }
   };
 
-  const downloadResults = async (format, provider = '') => {
+  const downloadProvider = async (format, provider = '') => {
     if (!job?._id) return;
     try {
       const params = new URLSearchParams({ format });
       if (provider === 'Zimbra Judge') params.set('zimbra', 'true');
       else if (provider) params.set('provider', provider);
       const response = await axios.get(`/sorter/jobs/${job._id}/export?${params.toString()}`, { responseType: 'blob' });
-      downloadBlob(response.data, `sorter-${provider ? provider.replace(/[^a-z0-9]+/gi, '-') : 'all'}.${format}`);
+      downloadBlob(response.data, `${(provider || 'sorter-results').replace(/[^a-z0-9_-]+/gi, '_')}.${format}`);
     } catch (requestError) {
       setError(requestError.response?.data?.error || requestError.message || 'Unable to export results.');
+    }
+  };
+
+  const exportAllProviders = async (event) => {
+    event.preventDefault();
+    if (!job?._id || exporting) return;
+    setExporting(true);
+    setError('');
+    setNotice('');
+    let electronSession = null;
+    let destinationLabel = '';
+    try {
+      let directoryHandle = null;
+      if (window.electronAPI?.chooseSorterExportDirectory) {
+        const selected = await window.electronAPI.chooseSorterExportDirectory();
+        if (selected.cancelled) return;
+        electronSession = selected.exportId;
+        destinationLabel = selected.directoryName;
+      } else if (window.showDirectoryPicker) {
+        directoryHandle = await window.showDirectoryPicker({ mode: 'readwrite' });
+        destinationLabel = directoryHandle.name || 'selected folder';
+      } else {
+        throw new Error('Folder export is not supported by this browser. Use InboxGuaranteed Desktop or a Chromium-based browser.');
+      }
+
+      const providerResponse = await axios.get(`/sorter/jobs/${job._id}/providers`);
+      const exportProviders = (providerResponse.data.providers || []).filter((item) => item.count > 0);
+      setProviderCounts(Object.fromEntries(exportProviders.map((item) => [item.name, item])));
+      if (!exportProviders.length) {
+        setNotice('There are no classified provider addresses to export for this task.');
+        setExportDialogOpen(false);
+        return;
+      }
+
+      const usedNames = new Set();
+      const failures = [];
+      let exportedFiles = 0;
+      let exportedAddresses = 0;
+      for (const provider of exportProviders) {
+        const filename = getProviderExportFilename(provider.name, exportFormat, usedNames);
+        let writable = null;
+        let fileStarted = false;
+        try {
+          setImportProgress(`Exporting ${provider.name} (${provider.count} addresses)…`);
+          if (directoryHandle) {
+            const fileHandle = await directoryHandle.getFileHandle(filename, { create: true });
+            writable = await fileHandle.createWritable();
+          }
+
+          const url = getSorterExportUrl(axios.defaults.baseURL, job._id, provider.name, exportFormat);
+          const headers = {};
+          const authorization = axios.defaults.headers.common.Authorization || (localStorage.getItem('token') ? `Bearer ${localStorage.getItem('token')}` : '');
+          if (authorization) headers.Authorization = authorization;
+          if (electronSession) {
+            fileStarted = true;
+            await window.electronAPI.streamSorterExportFile({
+              exportId: electronSession,
+              filename,
+              url,
+              authorization,
+              expectedCount: provider.count,
+            });
+            await window.electronAPI.finishSorterExportFile({ exportId: electronSession, filename, success: true });
+            exportedFiles += 1;
+            exportedAddresses += provider.count;
+            continue;
+          }
+          const response = await fetch(url, { headers, credentials: 'include' });
+          if (!response.ok || !response.body) {
+            const responseText = await response.text().catch(() => '');
+            throw new Error(responseText || `Server returned HTTP ${response.status}`);
+          }
+
+          const reader = response.body.getReader();
+          let exportedCount = 0;
+          while (true) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            for (const byte of value) {
+              if (byte === 10) exportedCount += 1;
+            }
+            await writable.write(value);
+          }
+          if (exportedCount !== provider.count) {
+            throw new Error(`Provider export count mismatch: expected ${provider.count}, received ${exportedCount}.`);
+          }
+          await writable.close();
+          exportedFiles += 1;
+          exportedAddresses += provider.count;
+        } catch (fileError) {
+          if (directoryHandle && writable) {
+            await writable.abort().catch(() => {});
+          } else if (electronSession && fileStarted) {
+            await window.electronAPI.finishSorterExportFile({ exportId: electronSession, filename, success: false }).catch(() => {});
+          }
+          failures.push(`${filename}: ${fileError.message || 'export failed'}`);
+        }
+      }
+
+      const summary = `Export ${failures.length ? 'partially completed' : 'completed'}: ${exportedFiles} provider file(s), ${exportedAddresses} unique email address(es), saved to ${destinationLabel}.`;
+      setNotice(failures.length ? `${summary} Failed: ${failures.join('; ')}` : summary);
+      setExportDialogOpen(false);
+    } catch (requestError) {
+      if (requestError.name !== 'AbortError') {
+        setError(requestError.response?.data?.error || requestError.message || 'Unable to export provider lists.');
+      }
+    } finally {
+      if (electronSession) {
+        await window.electronAPI.closeSorterExport(electronSession).catch(() => {});
+      }
+      setImportProgress('');
+      setExporting(false);
+    }
+  };
+
+  const reloadSorter = async () => {
+    if (refreshing) return;
+    setRefreshing(true);
+    setError('');
+    setNotice('');
+    try {
+      const [catalogResponse, jobsResponse] = await Promise.all([
+        axios.get('/sorter/providers'),
+        axios.get('/sorter/jobs'),
+      ]);
+      const loadedJobs = jobsResponse.data.jobs || [];
+      const refreshedJob = loadedJobs.find((item) => item._id === job?._id)
+        || loadedJobs.find((item) => ACTIVE_STATES.has(item.status))
+        || loadedJobs[0]
+        || null;
+      if (refreshedJob?._id) {
+        const latest = await axios.get(`/sorter/jobs/${refreshedJob._id}`);
+        refreshedJob && Object.assign(refreshedJob, latest.data.job);
+        await loadProviderCounts(refreshedJob._id);
+      } else {
+        setProviderCounts({});
+      }
+      setProviders(catalogResponse.data.providers || []);
+      setJobs(loadedJobs);
+      setJob(refreshedJob);
+      if (view === 'results' && refreshedJob?._id) {
+        await openProvider(selectedProvider, resultsPagination.page || 1, selectedProvider === 'Zimbra Judge', refreshedJob._id);
+      } else if (view === 'cache') {
+        const response = await axios.get('/sorter/cache');
+        setCache(response.data.entries || []);
+      }
+      setNotice('Email Sorter Pro refreshed from the latest saved task and results. Active processing was not interrupted.');
+    } catch (requestError) {
+      setError(requestError.response?.data?.error || requestError.message || 'Unable to reload Email Sorter Pro.');
+    } finally {
+      setRefreshing(false);
     }
   };
 
@@ -347,10 +547,30 @@ export default function EmailSorterDashboard() {
     }
   };
 
-  const filteredProviders = useMemo(() => providers.filter((provider) => (
-    provider.name.toLowerCase().includes(search.toLowerCase())
-    || provider.category.toLowerCase().includes(search.toLowerCase())
-  )), [providers, search]);
+  const providerCatalogue = useMemo(() => {
+    const catalogue = new Map(providers.map((provider) => [provider.name, { ...provider }]));
+    for (const [name, result] of Object.entries(providerCounts)) {
+      if (!catalogue.has(name)) catalogue.set(name, { name, category: result.category || 'Mail hosting / provider' });
+    }
+    return [...catalogue.values()]
+      .filter((provider) => provider.name.toLowerCase().includes(search.toLowerCase())
+        || provider.category.toLowerCase().includes(search.toLowerCase()))
+      .sort((left, right) => left.name.localeCompare(right.name));
+  }, [providers, providerCounts, search]);
+
+  const changeResultSort = (field) => {
+    const nextOrder = sortBy === field && sortOrder === 'asc' ? 'desc' : 'asc';
+    setSortBy(field);
+    setSortOrder(nextOrder);
+    openProvider(selectedProvider, 1, selectedProvider === 'Zimbra Judge', job?._id, { sortBy: field, sortOrder: nextOrder });
+  };
+
+  const toggleVisibleSelection = (checked) => {
+    const visibleIds = results.map((item) => item._id);
+    setSelectedResultIds((current) => checked
+      ? [...new Set([...current, ...visibleIds])]
+      : current.filter((id) => !visibleIds.includes(id)));
+  };
 
   const progress = job?.total ? Math.min(100, Math.round((job.processed / job.total) * 100)) : 0;
   const importedCount = Number.isFinite(job?.imported) ? job.imported : '—';
@@ -427,24 +647,84 @@ export default function EmailSorterDashboard() {
     return (
       <section className="rounded-xl border bg-white p-5 shadow-sm">
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <div><h2 className="text-xl font-bold">{selectedProvider || 'Zimbra Judge'} results</h2><p className="text-sm text-gray-600">{resultsPagination.total} records · MX-only evidence</p></div>
+          <div><h2 className="text-xl font-bold">{selectedProvider || 'Zimbra Judge'} results</h2><p className="text-sm text-gray-600">{resultsPagination.total} detailed records · page {resultsPagination.page} of {resultsPagination.totalPages || 1} · {selectedResultIds.length} selected</p></div>
           <div className="flex flex-wrap gap-2">
-            <button onClick={() => downloadResults('csv', selectedProvider)} className="rounded border px-3 py-2">Export CSV</button>
-            <button onClick={() => downloadResults('txt', selectedProvider)} className="rounded border px-3 py-2">Export TXT</button>
+            <button onClick={() => downloadProvider('csv', selectedProvider)} className="rounded border px-3 py-2">Export CSV</button>
+            <button onClick={() => downloadProvider('txt', selectedProvider)} className="rounded border px-3 py-2">Export TXT</button>
+            <button disabled={refreshing} onClick={reloadSorter} className="rounded border px-3 py-2 disabled:opacity-50">{refreshing ? 'Reloading…' : 'Reload Email Sorter Pro'}</button>
+            <button disabled={refreshing} onClick={() => openProvider(selectedProvider, resultsPagination.page || 1, selectedProvider === 'Zimbra Judge')} className="rounded border px-3 py-2 disabled:opacity-50">{refreshing ? 'Reloading…' : 'Reload List'}</button>
             <button onClick={() => setView('dashboard')} className="rounded border px-3 py-2">Back</button>
           </div>
         </div>
         {selectedProvider === 'Zimbra Judge' && <p className="mt-3 rounded bg-yellow-50 p-3 text-sm text-yellow-900">Only MX hostnames explicitly containing “zimbra” are shown as probable evidence; this does not prove mailbox hosting or mailbox existence.</p>}
+        <form className="mt-4 flex flex-wrap items-end gap-3" onSubmit={(event) => { event.preventDefault(); openProvider(selectedProvider, 1, selectedProvider === 'Zimbra Judge'); }}>
+          <label className="flex flex-col gap-1 text-sm">Search records
+            <input value={resultSearch} onChange={(event) => setResultSearch(event.target.value)} placeholder="Email, domain, evidence…" className="rounded border px-3 py-2" />
+          </label>
+          <label className="flex flex-col gap-1 text-sm">Classification status
+            <select value={resultStatus} onChange={(event) => {
+              const status = event.target.value;
+              setResultStatus(status);
+              openProvider(selectedProvider, 1, selectedProvider === 'Zimbra Judge', job?._id, { status });
+            }} className="rounded border px-3 py-2">
+              <option value="">All statuses</option>
+              <option value="Classified">Classified</option>
+              <option value="Unknown">Unclassified</option>
+              <option value="Invalid">Invalid</option>
+              <option value="Pending">Pending</option>
+            </select>
+          </label>
+          <button className="rounded bg-slate-800 px-3 py-2 text-sm text-white">Search</button>
+          <button type="button" onClick={() => {
+            setResultSearch('');
+            setResultStatus('');
+            openProvider(selectedProvider, 1, selectedProvider === 'Zimbra Judge', job?._id, { search: '', status: '' });
+          }} className="rounded border px-3 py-2 text-sm">Clear filters</button>
+        </form>
+        {(error || notice) && <div role={error ? 'alert' : 'status'} className={`mt-3 rounded-lg p-3 text-sm ${error ? 'bg-red-50 text-red-800' : 'bg-blue-50 text-blue-900'}`}>{error || notice}</div>}
         {results.length === 0 ? <p className="py-12 text-center text-gray-500">No matching addresses found for this provider.</p> : (
           <div className="mt-4 overflow-auto">
             <table className="min-w-full text-left text-sm">
-              <thead><tr className="border-b"><th className="p-2">Email address</th><th className="p-2">Domain</th><th className="p-2">MX hostname / priority</th><th className="p-2">Provider</th><th className="p-2">Confidence</th><th className="p-2">DNS status</th></tr></thead>
-              <tbody>{results.map((result) => (
-                <tr className="border-b" key={result._id}>
-                  <td className="p-2">{result.originalEmail}</td><td className="p-2">{result.domain || '—'}</td>
-                  <td className="p-2">{(result.mxRecords || []).map((mx) => `${mx.exchange} (${mx.priority})`).join(', ') || '—'}</td>
-                  <td className="p-2">{result.provider || 'Unknown'}</td><td className="p-2">{result.confidence}</td><td className="p-2">{result.dnsStatus}</td>
+              <thead>
+                <tr className="border-b">
+                  <th className="p-2"><input type="checkbox" aria-label="Select all records on this page" checked={results.length > 0 && results.every((item) => selectedResultIds.includes(item._id))} onChange={(event) => toggleVisibleSelection(event.target.checked)} /></th>
+                  {[
+                    ['originalEmail', 'Email address'],
+                    ['domain', 'Domain'],
+                    ['provider', 'Provider'],
+                    ['providerCategory', 'Provider category'],
+                    ['status', 'Classification'],
+                    ['confidence', 'Confidence'],
+                    ['dnsStatus', 'DNS status'],
+                  ].map(([field, label]) => (
+                    <th className="p-2" key={field}>
+                      <button type="button" onClick={() => changeResultSort(field)} className="font-semibold">{label}{sortBy === field ? (sortOrder === 'asc' ? ' ↑' : ' ↓') : ''}</button>
+                    </th>
+                  ))}
+                  <th className="p-2">Details</th>
                 </tr>
+              </thead>
+              <tbody>{results.map((result) => (
+                <Fragment key={result._id}>
+                  <tr className="border-b">
+                    <td className="p-2"><input type="checkbox" aria-label={`Select ${result.originalEmail}`} checked={selectedResultIds.includes(result._id)} onChange={(event) => setSelectedResultIds((current) => event.target.checked ? [...current, result._id] : current.filter((id) => id !== result._id))} /></td>
+                    <td className="p-2">{result.originalEmail}</td>
+                    <td className="p-2">{result.domain || '—'}</td>
+                    <td className="p-2">{result.provider || 'Unknown'}</td>
+                    <td className="p-2">{result.providerCategory || '—'}</td>
+                    <td className="p-2">{result.status}</td>
+                    <td className="p-2">{result.confidence}</td>
+                    <td className="p-2">{result.dnsStatus}</td>
+                    <td className="p-2"><button type="button" onClick={() => setExpandedResultId((current) => current === result._id ? '' : result._id)} className="text-blue-700">{expandedResultId === result._id ? 'Hide' : 'View'}</button></td>
+                  </tr>
+                  {expandedResultId === result._id && (
+                    <tr key={`${result._id}-details`} className="border-b bg-slate-50">
+                      <td colSpan="9" className="p-3">
+                        <pre className="max-h-80 overflow-auto whitespace-pre-wrap break-words text-xs">{JSON.stringify(result, null, 2)}</pre>
+                      </td>
+                    </tr>
+                  )}
+                </Fragment>
               ))}</tbody>
             </table>
           </div>
@@ -458,14 +738,17 @@ export default function EmailSorterDashboard() {
     <div className="space-y-5">
       <header className="flex flex-wrap items-center justify-between gap-3">
         <div><p className="text-xs font-semibold uppercase tracking-wide text-blue-700">EMAIL SORTER PRO MAX</p><h2 className="text-2xl font-bold">Email provider sorting</h2></div>
-        <div className="text-sm text-green-700">License active · {license?.licenseType || 'Lifetime'}</div>
+        <div className="flex flex-wrap items-center gap-3">
+          <div className="text-sm text-green-700">License active · {license?.licenseType || 'Lifetime'}</div>
+          <button type="button" disabled={refreshing} onClick={reloadSorter} className="rounded border px-3 py-2 text-sm disabled:opacity-50">{refreshing ? 'Reloading…' : 'Reload Email Sorter Pro'}</button>
+        </div>
       </header>
 
       <section className="flex flex-wrap gap-2 rounded-xl border bg-white p-3 shadow-sm">
         <button disabled={importBusy} onClick={() => fileInputRef.current?.click()} className="rounded bg-slate-800 px-3 py-2 text-sm text-white disabled:opacity-50">Open Email List</button>
         <input ref={fileInputRef} type="file" accept=".txt,.csv,text/plain,text/csv" multiple hidden onChange={importFiles} />
         <button disabled={importBusy || !paste.trim()} onClick={importPastedList} className="rounded bg-green-700 px-3 py-2 text-sm text-white disabled:opacity-50">Start Task</button>
-        <button disabled={!job?._id} onClick={() => downloadResults('txt')} className="rounded border px-3 py-2 text-sm disabled:opacity-50">Save List</button>
+        <button disabled={!job?._id || exporting} onClick={() => setExportDialogOpen(true)} className="rounded border px-3 py-2 text-sm disabled:opacity-50">Save List</button>
         <button disabled={!job?._id || importBusy || ['Queued', 'Processing', 'Pause Requested', 'Cancellation Requested'].includes(job?.status)} onClick={clearJob} className="rounded border px-3 py-2 text-sm disabled:opacity-50">Clear All</button>
         <button onClick={openCache} className="rounded border px-3 py-2 text-sm">Learned Cache</button>
         <button onClick={() => setView('activation')} className="rounded border px-3 py-2 text-sm">Register</button>
@@ -486,14 +769,14 @@ export default function EmailSorterDashboard() {
 
       <section className="rounded-xl border bg-white p-4 shadow-sm">
         <div className="mb-3 flex flex-wrap items-center justify-between gap-3">
-          <div><h3 className="font-bold">Provider catalogue</h3><p className="text-xs text-gray-500">{providers.length} visible provider definitions; unmatched MX hosts remain Unknown.</p></div>
+          <div><h3 className="font-bold">Provider catalogue</h3><p className="text-xs text-gray-500">{providerCatalogue.length} provider categories; counts reflect this task’s classified results.</p></div>
           <input aria-label="Search providers" value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Search providers" className="rounded border px-3 py-2 text-sm" />
         </div>
         <div className="max-h-[34rem] divide-y overflow-auto">
-          {filteredProviders.map((provider) => (
+          {providerCatalogue.map((provider) => (
             <div key={provider.name} className="flex items-center justify-between gap-3 py-2">
               <div className="flex min-w-0 items-center gap-3"><span className="flex h-8 w-8 items-center justify-center rounded-full bg-blue-50 text-xs font-bold text-blue-800">{provider.name.slice(0, 2).toUpperCase()}</span><div><div className="font-medium">{provider.name}</div><div className="text-xs text-gray-500">{provider.category}</div></div></div>
-              <div className="flex items-center gap-4"><span className="text-sm text-gray-600">{job?.providerCounts?.[provider.name] || 0}</span><button onClick={() => openProvider(provider.name)} className="rounded border px-3 py-1.5 text-xs">Open List</button></div>
+              <div className="flex items-center gap-4"><span className="text-sm text-gray-600">{ACTIVE_STATES.has(job?.status) ? (job?.providerCounts?.[provider.name] || 0) : (providerCounts[provider.name]?.count ?? job?.providerCounts?.[provider.name] ?? 0)}</span><button onClick={() => openProvider(provider.name)} className="rounded border px-3 py-1.5 text-xs">Open List</button></div>
             </div>
           ))}
         </div>
@@ -508,10 +791,28 @@ export default function EmailSorterDashboard() {
         {jobs.length > 1 && <label className="mt-4 block text-xs text-slate-200">Saved task <select value={job?._id || ''} onChange={(event) => setJob(jobs.find((item) => item._id === event.target.value) || null)} className="ml-2 rounded px-2 py-1 text-slate-900">{jobs.map((item) => <option key={item._id} value={item._id}>{item.filename || 'Email list'} — {item.status}</option>)}</select></label>}
       </section>
 
-      <footer className="flex flex-wrap gap-2 text-sm">
-        <button onClick={() => downloadResults('csv')} disabled={!job?._id} className="rounded border px-3 py-2 disabled:opacity-40">Export all CSV</button>
-        <button onClick={() => downloadResults('txt')} disabled={!job?._id} className="rounded border px-3 py-2 disabled:opacity-40">Export all TXT</button>
-      </footer>
+      {exportDialogOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4" role="presentation">
+          <form onSubmit={exportAllProviders} role="dialog" aria-modal="true" aria-labelledby="sorter-export-title" className="w-full max-w-md space-y-4 rounded-xl bg-white p-5 shadow-xl">
+            <div>
+              <h3 id="sorter-export-title" className="text-lg font-bold">Save all provider lists</h3>
+              <p className="mt-1 text-sm text-gray-600">Choose one format. Each non-empty provider will be saved as a separate file containing email addresses only.</p>
+            </div>
+            <label className="flex items-start gap-3 rounded border p-3">
+              <input type="radio" name="sorter-export-format" value="csv" checked={exportFormat === 'csv'} onChange={() => setExportFormat('csv')} />
+              <span><strong>Export all provider lists as CSV</strong><span className="block text-xs text-gray-500">One email address per row; no header or metadata.</span></span>
+            </label>
+            <label className="flex items-start gap-3 rounded border p-3">
+              <input type="radio" name="sorter-export-format" value="txt" checked={exportFormat === 'txt'} onChange={() => setExportFormat('txt')} />
+              <span><strong>Export all provider lists as TXT</strong><span className="block text-xs text-gray-500">One email address per line.</span></span>
+            </label>
+            <div className="flex justify-end gap-2">
+              <button type="button" disabled={exporting} onClick={() => setExportDialogOpen(false)} className="rounded border px-3 py-2 text-sm">Cancel</button>
+              <button disabled={exporting} className="rounded bg-blue-700 px-3 py-2 text-sm font-semibold text-white disabled:opacity-50">{exporting ? 'Exporting…' : 'Choose Folder & Export'}</button>
+            </div>
+          </form>
+        </div>
+      )}
     </div>
   );
 }

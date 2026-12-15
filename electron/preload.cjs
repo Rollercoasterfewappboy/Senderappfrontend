@@ -47,6 +47,11 @@ contextBridge.exposeInMainWorld('electronAPI', {
    */
   restartBackend: () => ipcRenderer.invoke('restart-backend'),
 
+  chooseSorterExportDirectory: () => ipcRenderer.invoke('sorter-export-select-directory'),
+  streamSorterExportFile: (payload) => ipcRenderer.invoke('sorter-export-stream-file', payload),
+  finishSorterExportFile: (payload) => ipcRenderer.invoke('sorter-export-finish-file', payload),
+  closeSorterExport: (exportId) => ipcRenderer.invoke('sorter-export-close', exportId),
+
   /**
    * Listen for app events
    */

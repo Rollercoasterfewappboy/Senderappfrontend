@@ -1,5 +1,6 @@
-const { app, BrowserWindow, Menu, ipcMain, session } = require('electron');
+const { app, BrowserWindow, Menu, ipcMain, session, dialog } = require('electron');
 const { pathToFileURL } = require('url');
+const { randomUUID } = require('crypto');
 const path = require('path');
 const fs = require('fs');
 const { spawn } = require('child_process');
@@ -63,6 +64,7 @@ let backendReady = false;
 let backendOwned = false;
 let backendError = null;
 let frontendOrigin = 'null';
+const sorterExportSessions = new Map();
 
 const hasSingleInstanceLock = app.requestSingleInstanceLock();
 if (!hasSingleInstanceLock) {
@@ -564,6 +566,115 @@ ipcMain.handle('console-warn', (event, args) => {
 
 ipcMain.handle('console-error', (event, args) => {
   console.error('[Renderer]', ...args);
+});
+
+ipcMain.handle('sorter-export-select-directory', async (event) => {
+  if (!mainWindow || event.sender !== mainWindow.webContents) {
+    throw new Error('Untrusted window cannot select an export directory.');
+  }
+  const result = await dialog.showOpenDialog(mainWindow, {
+    properties: ['openDirectory', 'createDirectory'],
+    title: 'Choose a folder for provider exports',
+  });
+  if (result.canceled || !result.filePaths[0]) return { cancelled: true };
+  const exportId = randomUUID();
+  const directory = path.resolve(result.filePaths[0]);
+  sorterExportSessions.set(exportId, directory);
+  return { cancelled: false, exportId, directoryName: path.basename(directory) || directory };
+});
+
+ipcMain.handle('sorter-export-stream-file', async (event, payload) => {
+  if (!mainWindow || event.sender !== mainWindow.webContents) {
+    throw new Error('Untrusted window cannot export sorter results.');
+  }
+  const { exportId, filename, url, authorization, expectedCount } = payload || {};
+  const directory = sorterExportSessions.get(exportId);
+  if (!directory) throw new Error('Sorter export session expired. Choose the destination folder again.');
+  if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,100}\.(csv|txt)$/i.test(filename || '')) {
+    throw new Error('Invalid provider export filename.');
+  }
+  if (typeof authorization !== 'string' || !/^Bearer\s+\S{8,}$/.test(authorization) || authorization.length > 8192) {
+    throw new Error('A valid user session is required to export sorter results.');
+  }
+  if (!Number.isInteger(expectedCount) || expectedCount < 1) {
+    throw new Error('Invalid expected provider record count.');
+  }
+  const requestedUrl = new URL(url);
+  const configuredBackendUrl = backendURL && new URL(backendURL);
+  if (!configuredBackendUrl || requestedUrl.origin !== configuredBackendUrl.origin
+    || !/^\/sorter\/jobs\/[a-f\d]{24}\/export$/i.test(requestedUrl.pathname)
+    || !['csv', 'txt'].includes(requestedUrl.searchParams.get('format'))
+    || !requestedUrl.searchParams.get('provider')) {
+    throw new Error('Invalid sorter export request.');
+  }
+  const client = requestedUrl.protocol === 'https:' ? https : http;
+  const temporaryPath = path.join(directory, `${filename}.${exportId}.tmp`);
+  await fs.promises.rm(temporaryPath, { force: true });
+  return new Promise((resolve, reject) => {
+    const output = fs.createWriteStream(temporaryPath, { flags: 'wx' });
+    const request = client.get(requestedUrl, { headers: { Authorization: authorization } }, (response) => {
+      if (response.statusCode !== 200) {
+        response.resume();
+        output.destroy();
+        fs.promises.rm(temporaryPath, { force: true }).finally(() => {
+          reject(new Error(`Sorter export failed with HTTP ${response.statusCode || 'unknown'}.`));
+        });
+        return;
+      }
+      let exportedCount = 0;
+      response.on('data', (chunk) => {
+        for (const byte of chunk) {
+          if (byte === 10) exportedCount += 1;
+        }
+      });
+      response.pipe(output);
+      output.once('finish', () => {
+        if (exportedCount !== expectedCount) {
+          fs.promises.rm(temporaryPath, { force: true }).finally(() => {
+            reject(new Error(`Provider export count mismatch: expected ${expectedCount}, received ${exportedCount}.`));
+          });
+          return;
+        }
+        resolve({ success: true, count: exportedCount });
+      });
+      output.once('error', (error) => {
+        fs.promises.rm(temporaryPath, { force: true }).finally(() => reject(error));
+      });
+    });
+    request.setTimeout(60000, () => request.destroy(new Error('Sorter export request timed out.')));
+    request.once('error', (error) => {
+      output.destroy();
+      fs.promises.rm(temporaryPath, { force: true }).finally(() => reject(error));
+    });
+  });
+});
+
+ipcMain.handle('sorter-export-finish-file', (event, payload) => {
+  if (!mainWindow || event.sender !== mainWindow.webContents) {
+    throw new Error('Untrusted window cannot finalize sorter exports.');
+  }
+  const { exportId, filename, success } = payload || {};
+  const directory = sorterExportSessions.get(exportId);
+  if (!directory || !/^[A-Za-z0-9][A-Za-z0-9_-]{0,100}\.(csv|txt)$/i.test(filename || '')) {
+    throw new Error('Invalid sorter export session or filename.');
+  }
+  const temporaryPath = path.join(directory, `${filename}.${exportId}.tmp`);
+  if (success) {
+    const destination = path.join(directory, filename);
+    fs.rmSync(destination, { force: true });
+    fs.renameSync(temporaryPath, destination);
+  } else {
+    fs.rmSync(temporaryPath, { force: true });
+  }
+  return { success: true };
+});
+
+ipcMain.handle('sorter-export-close', (event, exportId) => {
+  if (!mainWindow || event.sender !== mainWindow.webContents) {
+    throw new Error('Untrusted window cannot close sorter exports.');
+  }
+  sorterExportSessions.delete(exportId);
+  return { success: true };
 });
 
 ipcMain.handle('get-backend-url', () => {
