@@ -15,10 +15,20 @@ vi.mock('../../utils/apiClient', () => ({
   },
 }));
 
+vi.mock('../../utils/persistentImportFiles', () => ({
+  clearPersistentImportFiles: vi.fn(),
+  loadPersistentImportFiles: vi.fn(),
+  savePersistentImportFiles: vi.fn(),
+  savePersistentImportProgress: vi.fn(),
+}));
+
+import { clearPersistentImportFiles, loadPersistentImportFiles, savePersistentImportProgress } from '../../utils/persistentImportFiles';
+
 describe('EmailVerifierDashboard', () => {
   beforeEach(() => {
     vi.stubGlobal('React', React);
     vi.clearAllMocks();
+    loadPersistentImportFiles.mockResolvedValue(null);
   });
 
   afterEach(() => {
@@ -44,7 +54,7 @@ describe('EmailVerifierDashboard', () => {
     expect(screen.queryByText(/Existing Sending IP status:/i)).toBeNull();
     expect(screen.getByText('Port 25')).toBeTruthy();
     expect(screen.getAllByText('Not Tested').length).toBeGreaterThan(0);
-    await waitFor(() => expect(axios.get).toHaveBeenCalledWith('/email-verifier/jobs'));
+    await waitFor(() => expect(axios.get).toHaveBeenCalledWith('/email-verifier/jobs', expect.objectContaining({ timeout: expect.any(Number) })));
   });
 
   it('displays the verified verifier egress separately from the authorized Sending IP', async () => {
@@ -173,10 +183,59 @@ describe('EmailVerifierDashboard', () => {
 
     render(<MemoryRouter><EmailVerifierDashboard /></MemoryRouter>);
 
-    await waitFor(() => expect(axios.get).toHaveBeenCalledWith(expect.stringMatching(/\/email-verifier\/jobs\/job-valid\/results\?/)));
+    await waitFor(() => expect(axios.get).toHaveBeenCalledWith(expect.stringMatching(/\/email-verifier\/jobs\/job-valid\/results\?/), expect.objectContaining({ timeout: expect.any(Number) })));
     expect(await screen.findByText('Domain Verified')).toBeTruthy();
     expect(screen.getByText('Unconfirmed')).toBeTruthy();
     expect(screen.getByText(/individual mailbox existence remains unconfirmed/i)).toBeTruthy();
+  });
+
+  it('prevents duplicate exports and reports successful email-only downloads', async () => {
+    const savedJob = { _id: 'job-export', filename: 'contacts.csv', status: 'Completed', total: 1, processed: 1 };
+    let resolveExport;
+    axios.get.mockImplementation((path) => {
+      if (path === '/email-verifier/license') {
+        return Promise.resolve({ data: { active: true, license: { licenseType: 'Lifetime' } } });
+      }
+      if (path === '/composition/sending-ip') return Promise.resolve({ data: { status: 'Authorized' } });
+      if (path === '/email-verifier/jobs') return Promise.resolve({ data: { jobs: [savedJob] } });
+      if (path.startsWith('/email-verifier/jobs/job-export/results')) {
+        return Promise.resolve({ data: { results: [], pagination: { page: 1, totalPages: 0, total: 0 } } });
+      }
+      if (path.includes('/export?format=csv')) {
+        return new Promise((resolve) => { resolveExport = resolve; });
+      }
+      return Promise.resolve({ data: { job: savedJob } });
+    });
+    const createObjectUrl = vi.fn(() => 'blob:export');
+    const revokeObjectUrl = vi.fn();
+    const originalCreateObjectUrl = URL.createObjectURL;
+    const originalRevokeObjectUrl = URL.revokeObjectURL;
+    Object.defineProperty(URL, 'createObjectURL', { configurable: true, value: createObjectUrl });
+    Object.defineProperty(URL, 'revokeObjectURL', { configurable: true, value: revokeObjectUrl });
+    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+
+    try {
+      render(<MemoryRouter><EmailVerifierDashboard /></MemoryRouter>);
+      fireEvent.click(await screen.findByRole('button', { name: 'Export CSV' }));
+
+      expect(await screen.findByRole('button', { name: 'Preparing CSV…' })).toBeDisabled();
+      expect(screen.getByRole('button', { name: 'Export TXT' })).toBeDisabled();
+      expect(axios.get).toHaveBeenCalledWith(
+        '/email-verifier/jobs/job-export/export?format=csv',
+        expect.objectContaining({ responseType: 'blob', timeout: 120000 }),
+      );
+
+      resolveExport({ data: new Blob(['email\r\nverified@example.com\r\n'], { type: 'text/csv' }) });
+      expect(await screen.findByText('CSV download started.')).toBeTruthy();
+      expect(createObjectUrl).toHaveBeenCalledOnce();
+      expect(click).toHaveBeenCalledOnce();
+    } finally {
+      click.mockRestore();
+      if (originalCreateObjectUrl) Object.defineProperty(URL, 'createObjectURL', { configurable: true, value: originalCreateObjectUrl });
+      else delete URL.createObjectURL;
+      if (originalRevokeObjectUrl) Object.defineProperty(URL, 'revokeObjectURL', { configurable: true, value: originalRevokeObjectUrl });
+      else delete URL.revokeObjectURL;
+    }
   });
 
   it('reloads latest active job progress and results without starting another job', async () => {
@@ -217,7 +276,7 @@ describe('EmailVerifierDashboard', () => {
 
     expect(await screen.findByText('Remaining: 1')).toBeTruthy();
     expect(await screen.findByText(/refreshed from the latest saved data/i)).toBeTruthy();
-    expect(axios.get).toHaveBeenCalledWith('/email-verifier/jobs/job-1');
+    expect(axios.get).toHaveBeenCalledWith('/email-verifier/jobs/job-1', expect.objectContaining({ timeout: expect.any(Number) }));
     expect(axios.post).not.toHaveBeenCalled();
   });
 
@@ -243,10 +302,84 @@ describe('EmailVerifierDashboard', () => {
     });
 
     render(<MemoryRouter><EmailVerifierDashboard /></MemoryRouter>);
-    await waitFor(() => expect(axios.get).toHaveBeenCalledWith('/email-verifier/jobs'));
+    await waitFor(() => expect(axios.get).toHaveBeenCalledWith('/email-verifier/jobs', expect.objectContaining({ timeout: expect.any(Number) })));
     fireEvent.click(await screen.findByRole('button', { name: 'Start saved job' }));
 
-    await waitFor(() => expect(axios.post).toHaveBeenCalledWith('/email-verifier/jobs/job-pending/start'));
+    await waitFor(() => expect(axios.post).toHaveBeenCalledWith('/email-verifier/jobs/job-pending/start', {}, expect.objectContaining({ timeout: expect.any(Number) })));
     await waitFor(() => expect(screen.queryByRole('button', { name: 'Start saved job' })).toBeNull());
+  });
+
+  it('resumes a job paused by a network interruption when connectivity is available', async () => {
+    const recoveredJob = {
+      _id: 'job-recovered',
+      filename: 'contacts.csv',
+      status: 'Paused',
+      networkStatus: 'Reconnecting',
+      total: 2,
+      processed: 1,
+      valid: 1,
+      invalid: 0,
+      catchAll: 0,
+      risky: 0,
+      unknown: 0,
+    };
+    const resumedJob = { ...recoveredJob, status: 'Processing', networkStatus: 'Verifying' };
+    axios.get.mockImplementation((path) => {
+      if (path === '/email-verifier/license') return Promise.resolve({ data: { active: true } });
+      if (path === '/composition/sending-ip') return Promise.resolve({ data: { status: 'Authorized' } });
+      if (path === '/email-verifier/jobs') return Promise.resolve({ data: { jobs: [recoveredJob] } });
+      if (path.startsWith('/email-verifier/jobs/job-recovered/results')) {
+        return Promise.resolve({ data: { results: [], pagination: { page: 1, totalPages: 0, total: 0 } } });
+      }
+      return Promise.resolve({ data: { job: resumedJob } });
+    });
+    axios.post.mockResolvedValue({ data: { job: resumedJob } });
+
+    render(<MemoryRouter><EmailVerifierDashboard /></MemoryRouter>);
+
+    await waitFor(() => expect(axios.post).toHaveBeenCalledWith(
+      '/email-verifier/jobs/job-recovered/start',
+      {},
+      expect.objectContaining({ timeout: expect.any(Number) }),
+    ));
+    expect(await screen.findByText('contacts.csv · Verifying')).toBeTruthy();
+  });
+
+  it('restores a pending verifier import from its persisted batch checkpoint', async () => {
+    const pendingJob = { _id: 'job-import', filename: 'contacts.txt', status: 'Pending', total: 0, processed: 0 };
+    const resumedJob = { ...pendingJob, status: 'Processing', networkStatus: 'Verifying', total: 1 };
+    loadPersistentImportFiles.mockResolvedValue({
+      files: [{ file: { name: 'recovered.txt', text: async () => 'restored@example.com' }, nextBatchIndex: 0 }],
+    });
+    axios.get.mockImplementation((path) => {
+      if (path === '/email-verifier/license') return Promise.resolve({ data: { active: true } });
+      if (path === '/composition/sending-ip') return Promise.resolve({ data: { status: 'Authorized' } });
+      if (path === '/email-verifier/jobs') return Promise.resolve({ data: { jobs: [pendingJob] } });
+      if (path.startsWith(`/email-verifier/jobs/${pendingJob._id}/results`)) {
+        return Promise.resolve({ data: { results: [], pagination: { page: 1, totalPages: 0, total: 0 } } });
+      }
+      return Promise.resolve({ data: { job: resumedJob } });
+    });
+    axios.post.mockImplementation((path) => Promise.resolve({
+      data: { job: path.endsWith('/start') ? resumedJob : pendingJob },
+    }));
+
+    render(<MemoryRouter><EmailVerifierDashboard /></MemoryRouter>);
+
+    await waitFor(() => expect(axios.post).toHaveBeenCalledWith(
+      `/email-verifier/jobs/${pendingJob._id}/records`,
+      {
+        records: [{ email: 'restored@example.com', source: 'recovered.txt' }],
+        batchId: `${pendingJob._id}:0:0`,
+      },
+      expect.objectContaining({ timeout: expect.any(Number) }),
+    ));
+    await waitFor(() => expect(axios.post).toHaveBeenCalledWith(
+      `/email-verifier/jobs/${pendingJob._id}/start`,
+      {},
+      expect.objectContaining({ timeout: expect.any(Number) }),
+    ));
+    expect(savePersistentImportProgress).toHaveBeenCalledWith('verifier', pendingJob._id, 0, 1);
+    expect(clearPersistentImportFiles).toHaveBeenCalledWith('verifier', pendingJob._id);
   });
 });

@@ -29,26 +29,26 @@ function safeConvertToArray(obj) {
 
 const SENT_EMAIL_STATUSES = new Set(['Accepted', 'Sent', 'Success']);
 const FAILED_EMAIL_STATUSES = new Set(['Failed']);
+const MAX_RECENT_EMAIL_ACTIVITIES = 100;
 
 function upsertEmailActivities(previous, incoming) {
   const statusRank = { Queued: 0, Processing: 1, Accepted: 2, Sent: 2, Failed: 2, Unknown: 2, Cancelled: 2 };
-  const activities = [...previous];
+  const activities = new Map(
+    previous
+      .filter((item) => item?.email)
+      .map((item) => [item.email.toLowerCase(), item]),
+  );
 
   for (const activity of incoming) {
     if (!activity?.email) continue;
     const key = activity.email.toLowerCase();
-    const index = activities.findIndex((item) => item.email?.toLowerCase() === key);
-    if (index < 0) {
-      activities.unshift(activity);
-      continue;
-    }
-
-    const current = activities[index];
-    if ((statusRank[current.status] || 0) > (statusRank[activity.status] || 0)) continue;
-    activities[index] = { ...current, ...activity };
+    const current = activities.get(key);
+    if (current && (statusRank[current.status] || 0) > (statusRank[activity.status] || 0)) continue;
+    activities.delete(key);
+    activities.set(key, current ? { ...current, ...activity } : activity);
   }
 
-  return activities;
+  return [...activities.values()].slice(-MAX_RECENT_EMAIL_ACTIVITIES).reverse();
 }
 
 function toEmailActivity(recipient) {
@@ -103,6 +103,10 @@ export default function EmailDashboard() {
   const [liveActivities, setLiveActivities] = useState([]);
   const [jobMetrics, setJobMetrics] = useState(null);
   const [currentJobId, setCurrentJobId] = useState(null);
+  const [recipientPage, setRecipientPage] = useState(1);
+  const [recipientPageRows, setRecipientPageRows] = useState([]);
+  const [recipientPageCount, setRecipientPageCount] = useState(0);
+  const [recipientPageTotalPages, setRecipientPageTotalPages] = useState(1);
   const [sendingJobs, setSendingJobs] = useState([]);
   const [failedRecipientsJobId, setFailedRecipientsJobId] = useState('');
   const [failedRecipients, setFailedRecipients] = useState([]);
@@ -161,6 +165,7 @@ export default function EmailDashboard() {
 
         socket.on('email-send-start', (data) => {
           setCurrentJobId(data.jobId);
+          setRecipientPage(1);
           setFailedRecipientsJobId(data.jobId);
           setSendingJobs((previous) => [
             { _id: data.jobId, channel: 'email', status: 'Processing', createdAt: new Date().toISOString() },
@@ -328,32 +333,54 @@ export default function EmailDashboard() {
         const job = response.data?.job;
         if (!job || stopped) return;
 
-        const recipients = (job.recipients || []).map((recipient) => toEmailActivity(recipient));
-        const uniqueRecipients = [...new Map(
-          recipients.filter((recipient) => recipient.email).map((recipient) => [recipient.email.toLowerCase(), recipient])
-        ).values()];
-        const successful = uniqueRecipients.filter((recipient) => SENT_EMAIL_STATUSES.has(recipient.status)).length;
-        const failed = uniqueRecipients.filter((recipient) => FAILED_EMAIL_STATUSES.has(recipient.status)).length;
-        const total = uniqueRecipients.length;
-
-        setQueuedTotal(total);
-        setSentCount(successful);
-        setFailedCount(failed);
-        const pending = uniqueRecipients.filter((recipient) => ['Pending', 'Queued'].includes(recipient.status)).length;
-        const processing = uniqueRecipients.filter((recipient) => recipient.status === 'Processing').length;
-        const retrying = uniqueRecipients.filter((recipient) => recipient.status === 'Retrying').length;
-        const deferred = uniqueRecipients.filter((recipient) => recipient.status === 'Deferred').length;
-        setRemainingCount(pending + processing + retrying + deferred);
-        setLiveActivities((previous) => upsertEmailActivities(previous, uniqueRecipients));
+        const normalized = job.recipientStorageVersion === 2;
+        if (normalized) {
+          const recipientsResponse = await axios.get(
+            `/composition/sending-jobs/${currentJobId}/recipients?page=${recipientPage}&limit=100`,
+          );
+          if (stopped) return;
+          setRecipientPageRows(recipientsResponse.data?.recipients || []);
+          setRecipientPageCount(recipientsResponse.data?.count || 0);
+          setRecipientPageTotalPages(recipientsResponse.data?.totalPages || 1);
+        } else {
+          setRecipientPageRows([]);
+          setRecipientPageCount(0);
+          setRecipientPageTotalPages(1);
+        }
+        let uniqueRecipients = [];
+        if (normalized) {
+          setQueuedTotal(job.totalRecipients || 0);
+          setSentCount(job.successCount || 0);
+          setFailedCount(job.failedCount || 0);
+          setRemainingCount((job.pendingCount || 0) + (job.processingCount || 0) + (job.retryingCount || 0) + (job.deferredCount || 0));
+        } else {
+          const recipients = (job.recipients || []).map((recipient) => toEmailActivity(recipient));
+          uniqueRecipients = [...new Map(
+            recipients.filter((recipient) => recipient.email).map((recipient) => [recipient.email.toLowerCase(), recipient])
+          ).values()];
+          const successful = uniqueRecipients.filter((recipient) => SENT_EMAIL_STATUSES.has(recipient.status)).length;
+          const failed = uniqueRecipients.filter((recipient) => FAILED_EMAIL_STATUSES.has(recipient.status)).length;
+          const total = uniqueRecipients.length;
+          setQueuedTotal(total);
+          setSentCount(successful);
+          setFailedCount(failed);
+          const pending = uniqueRecipients.filter((recipient) => ['Pending', 'Queued'].includes(recipient.status)).length;
+          const processing = uniqueRecipients.filter((recipient) => recipient.status === 'Processing').length;
+          const retrying = uniqueRecipients.filter((recipient) => recipient.status === 'Retrying').length;
+          const deferred = uniqueRecipients.filter((recipient) => recipient.status === 'Deferred').length;
+          setRemainingCount(pending + processing + retrying + deferred);
+        }
+        if (!normalized) setLiveActivities((previous) => upsertEmailActivities(previous, uniqueRecipients));
         setJobMetrics({
+          recipientStorageVersion: job.recipientStorageVersion || 1,
           status: job.status,
           operationState: getOperationState(job),
-          pending: uniqueRecipients.filter((recipient) => ['Pending', 'Queued'].includes(recipient.status)).length,
-          processing: uniqueRecipients.filter((recipient) => recipient.status === 'Processing').length,
-          retrying: uniqueRecipients.filter((recipient) => recipient.status === 'Retrying').length,
-          deferred: uniqueRecipients.filter((recipient) => recipient.status === 'Deferred').length,
-          uncertain: uniqueRecipients.filter((recipient) => ['Unknown', 'Uncertain'].includes(recipient.status)).length,
-          cancelled: uniqueRecipients.filter((recipient) => recipient.status === 'Cancelled').length,
+          pending: normalized ? (job.pendingCount || 0) : uniqueRecipients.filter((recipient) => ['Pending', 'Queued'].includes(recipient.status)).length,
+          processing: normalized ? (job.processingCount || 0) : uniqueRecipients.filter((recipient) => recipient.status === 'Processing').length,
+          retrying: normalized ? (job.retryingCount || 0) : uniqueRecipients.filter((recipient) => recipient.status === 'Retrying').length,
+          deferred: normalized ? (job.deferredCount || 0) : uniqueRecipients.filter((recipient) => recipient.status === 'Deferred').length,
+          uncertain: normalized ? (job.unknownCount || 0) : uniqueRecipients.filter((recipient) => ['Unknown', 'Uncertain'].includes(recipient.status)).length,
+          cancelled: normalized ? (job.cancelledCount || 0) : uniqueRecipients.filter((recipient) => recipient.status === 'Cancelled').length,
           configuredThreads: job.configuredThreads || 1,
           activeThreads: (job.workers || []).filter((worker) => ['Active', 'Processing'].includes(worker.status)).length,
           currentConnections: job.currentConnections || 0,
@@ -387,10 +414,26 @@ export default function EmailDashboard() {
       stopped = true;
       clearInterval(timer);
     };
-  }, [currentJobId]);
+  }, [currentJobId, recipientPage]);
 
   const controlSendingJob = async (action, jobId) => {
-    const response = await axios.post(`/composition/sending-jobs/${jobId}/${action}`);
+    const previousMetrics = jobMetrics;
+    if (action === 'cancel') {
+      setJobMetrics((previous) => ({
+        ...previous,
+        status: 'Cancellation Requested',
+        operationState: 'Stopping',
+      }));
+    }
+    let response;
+    try {
+      response = await axios.post(`/composition/sending-jobs/${jobId}/${action}`);
+    } catch (error) {
+      if (action === 'cancel') {
+        setJobMetrics((current) => current?.operationState === 'Stopping' ? previousMetrics : current);
+      }
+      throw error;
+    }
     const job = response.data?.job;
     if (job) {
       setJobMetrics((previous) => ({
@@ -946,6 +989,45 @@ export default function EmailDashboard() {
                         <span className="ml-2 text-xs text-gray-500">{act.sentAt ? new Date(act.sentAt).toLocaleTimeString() : ''}</span>
                         <span className="ml-2">
                           {act.status === 'Failed' ? `Failed: ${act.error || 'error'}` : act.status === 'Sent' ? 'Sent' : act.status}
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+              {currentJobId && jobMetrics?.recipientStorageVersion === 2 && (
+                <div className="mt-4 border-t pt-3 text-xs">
+                  <div className="flex items-center justify-between gap-3">
+                    <div className="font-semibold">Campaign recipients</div>
+                    <div className="flex items-center gap-2">
+                      <span>{recipientPageCount.toLocaleString()} total · Page {recipientPage} of {recipientPageTotalPages}</span>
+                      <button
+                        type="button"
+                        aria-label="Previous recipient page"
+                        disabled={recipientPage <= 1}
+                        onClick={() => setRecipientPage((page) => Math.max(1, page - 1))}
+                        className="rounded border px-2 py-1 disabled:opacity-50"
+                      >
+                        Previous
+                      </button>
+                      <button
+                        type="button"
+                        aria-label="Next recipient page"
+                        disabled={recipientPage >= recipientPageTotalPages}
+                        onClick={() => setRecipientPage((page) => Math.min(recipientPageTotalPages, page + 1))}
+                        className="rounded border px-2 py-1 disabled:opacity-50"
+                      >
+                        Next
+                      </button>
+                    </div>
+                  </div>
+                  <ul className="mt-2 max-h-40 overflow-y-auto">
+                    {recipientPageRows.map((recipient) => (
+                      <li key={recipient._id || recipient.recipient} className="flex justify-between gap-3 py-1">
+                        <span className="truncate">{recipient.recipient}</span>
+                        <span className={recipient.status === 'Failed' ? 'text-red-600' : recipient.status === 'Processing' ? 'text-blue-700' : 'text-gray-600'}>
+                          {recipient.status}
+                          {recipient.error ? `: ${recipient.error}` : ''}
                         </span>
                       </li>
                     ))}

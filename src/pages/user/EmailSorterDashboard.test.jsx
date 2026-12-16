@@ -18,6 +18,15 @@ vi.mock('../../utils/apiClient', () => ({
   },
 }));
 
+vi.mock('../../utils/persistentImportFiles', () => ({
+  clearPersistentImportFiles: vi.fn(),
+  loadPersistentImportFiles: vi.fn(),
+  savePersistentImportFiles: vi.fn(),
+  savePersistentImportProgress: vi.fn(),
+}));
+
+import { clearPersistentImportFiles, loadPersistentImportFiles, savePersistentImportProgress } from '../../utils/persistentImportFiles';
+
 const job = {
   _id: '0123456789abcdef01234567',
   filename: 'contacts.csv',
@@ -52,6 +61,7 @@ describe('EmailSorterDashboard provider management', () => {
   beforeEach(() => {
     vi.stubGlobal('React', React);
     vi.clearAllMocks();
+    loadPersistentImportFiles.mockResolvedValue(null);
     configureApi();
   });
 
@@ -61,8 +71,8 @@ describe('EmailSorterDashboard provider management', () => {
     fireEvent.click(await screen.findByRole('button', { name: 'Reload Email Sorter Pro' }));
 
     expect(await screen.findByText(/refreshed from the latest saved task/i)).toBeTruthy();
-    expect(axios.get).toHaveBeenCalledWith(`/sorter/jobs/${job._id}`);
-    expect(axios.get).toHaveBeenCalledWith(`/sorter/jobs/${job._id}/providers`);
+    expect(axios.get).toHaveBeenCalledWith(`/sorter/jobs/${job._id}`, expect.objectContaining({ timeout: expect.any(Number) }));
+    expect(axios.get).toHaveBeenCalledWith(`/sorter/jobs/${job._id}/providers`, expect.objectContaining({ timeout: expect.any(Number) }));
     expect(axios.post).not.toHaveBeenCalled();
     expect(screen.getByText('Gmail')).toBeTruthy();
   });
@@ -75,7 +85,7 @@ describe('EmailSorterDashboard provider management', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Reload Email Sorter Pro' }));
 
     expect(await screen.findByText(/refreshed from the latest saved task/i)).toBeTruthy();
-    expect(axios.get).toHaveBeenCalledWith(expect.stringMatching(/\/sorter\/jobs\/.*\/results\?/));
+    expect(axios.get).toHaveBeenCalledWith(expect.stringMatching(/\/sorter\/jobs\/.*\/results\?/), expect.objectContaining({ timeout: expect.any(Number) }));
     expect(axios.post).not.toHaveBeenCalled();
   });
 
@@ -120,5 +130,71 @@ describe('EmailSorterDashboard provider management', () => {
     ]);
     expect(screen.getByText(/2 provider file\(s\), 2 unique email address\(es\)/i)).toBeTruthy();
     expect(window.showDirectoryPicker).toHaveBeenCalledTimes(1);
+  });
+
+  it('resumes an interrupted sorter job without reimporting its saved records', async () => {
+    const interruptedJob = {
+      ...job,
+      status: 'Paused',
+      networkStatus: 'Reconnecting',
+      processed: 1,
+      total: 2,
+    };
+    const resumedJob = { ...interruptedJob, status: 'Processing', networkStatus: 'Resuming' };
+    axios.get.mockImplementation((url) => {
+      if (url === '/sorter/license') return Promise.resolve({ data: { active: true } });
+      if (url === '/sorter/providers') return Promise.resolve({ data: { providers: [] } });
+      if (url === '/sorter/jobs') return Promise.resolve({ data: { jobs: [interruptedJob] } });
+      if (url === `/sorter/jobs/${interruptedJob._id}/providers`) return Promise.resolve({ data: { providers: [] } });
+      if (url === `/sorter/jobs/${interruptedJob._id}`) return Promise.resolve({ data: { job: resumedJob } });
+      return Promise.resolve({ data: { results: [], pagination: { page: 1, total: 0, totalPages: 0 } } });
+    });
+    axios.post.mockResolvedValue({ data: { job: resumedJob } });
+
+    render(<EmailSorterDashboard />);
+
+    await waitFor(() => expect(axios.post).toHaveBeenCalledWith(
+      `/sorter/jobs/${interruptedJob._id}/resume`,
+      {},
+      expect.objectContaining({ timeout: expect.any(Number) }),
+    ));
+    expect(axios.post).toHaveBeenCalledTimes(1);
+    expect(await screen.findByText(/Resuming/)).toBeTruthy();
+  });
+
+  it('restores a pending file import from its persisted batch checkpoint', async () => {
+    const pendingJob = { ...job, status: 'Pending', total: 0, processed: 0 };
+    const resumedJob = { ...pendingJob, status: 'Processing', networkStatus: 'Sorting', total: 1 };
+    loadPersistentImportFiles.mockResolvedValue({
+      files: [{ file: { name: 'recovered.txt', text: async () => 'restored@example.com' }, nextBatchIndex: 0 }],
+    });
+    axios.get.mockImplementation((url) => {
+      if (url === '/sorter/license') return Promise.resolve({ data: { active: true } });
+      if (url === '/sorter/providers') return Promise.resolve({ data: { providers: [] } });
+      if (url === '/sorter/jobs') return Promise.resolve({ data: { jobs: [pendingJob] } });
+      if (url === `/sorter/jobs/${pendingJob._id}/providers`) return Promise.resolve({ data: { providers: [] } });
+      return Promise.resolve({ data: { job: resumedJob } });
+    });
+    axios.post.mockImplementation((url) => Promise.resolve({
+      data: { job: url.endsWith('/start') ? resumedJob : pendingJob },
+    }));
+
+    render(<EmailSorterDashboard />);
+
+    await waitFor(() => expect(axios.post).toHaveBeenCalledWith(
+      `/sorter/jobs/${pendingJob._id}/records`,
+      {
+        records: [{ email: 'restored@example.com', source: 'recovered.txt' }],
+        batchId: `${pendingJob._id}:0:0`,
+      },
+      expect.objectContaining({ timeout: expect.any(Number) }),
+    ));
+    await waitFor(() => expect(axios.post).toHaveBeenCalledWith(
+      `/sorter/jobs/${pendingJob._id}/start`,
+      {},
+      expect.objectContaining({ timeout: expect.any(Number) }),
+    ));
+    expect(savePersistentImportProgress).toHaveBeenCalledWith('sorter', pendingJob._id, 0, 1);
+    expect(clearPersistentImportFiles).toHaveBeenCalledWith('sorter', pendingJob._id);
   });
 });

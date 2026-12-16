@@ -1,6 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import axios from '../../utils/apiClient';
+import { createClientRequestId, withNetworkRetry } from '../../utils/networkRetry';
+import {
+  clearPersistentImportFiles,
+  loadPersistentImportFiles,
+  savePersistentImportFiles,
+  savePersistentImportProgress,
+} from '../../utils/persistentImportFiles';
 
 const EMAIL_PATTERN = /[A-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Z0-9](?:[A-Z0-9-]*[A-Z0-9])?(?:\.[A-Z0-9](?:[A-Z0-9-]*[A-Z0-9])?)+/gi;
 const ACTIVE_STATES = new Set(['Pending', 'Queued', 'Processing', 'Pause Requested', 'Cancellation Requested']);
@@ -54,17 +61,40 @@ async function streamFileInBatches(file, onBatch) {
   return total;
 }
 
+async function uploadPersistentFile(job, file, fileIndex, nextBatchIndex, requestWithRecovery) {
+  let batchIndex = 0;
+  return streamFileInBatches(file, async (emails) => {
+    const currentBatchIndex = batchIndex;
+    batchIndex += 1;
+    if (currentBatchIndex < nextBatchIndex) return;
+    const batchId = `${job._id}:${fileIndex}:${currentBatchIndex}`;
+    await requestWithRecovery((timeout) => axios.post(
+      `/email-verifier/jobs/${job._id}/records`,
+      { records: emails.map((email) => ({ email, source: file.name })), batchId },
+      { timeout },
+    ));
+    await savePersistentImportProgress('verifier', job._id, fileIndex, currentBatchIndex + 1);
+  });
+}
+
 function saveBlob(blob, filename) {
   const url = URL.createObjectURL(blob);
   const anchor = document.createElement('a');
   anchor.href = url;
   anchor.download = filename;
+  document.body.appendChild(anchor);
   anchor.click();
-  URL.revokeObjectURL(url);
+  anchor.remove();
+  const revokeObjectUrl = URL.revokeObjectURL;
+  if (typeof revokeObjectUrl === 'function') {
+    window.setTimeout(() => revokeObjectUrl.call(URL, url), 1000);
+  }
 }
 
 export default function EmailVerifierDashboard() {
   const fileInputRef = useRef(null);
+  const recoveringJobRef = useRef(false);
+  const activeImportJobsRef = useRef(new Set());
   const [license, setLicense] = useState(null);
   const [licenseActive, setLicenseActive] = useState(false);
   const [licenseKey, setLicenseKey] = useState('');
@@ -83,23 +113,48 @@ export default function EmailVerifierDashboard() {
   const [singleEmail, setSingleEmail] = useState('');
   const [concurrency, setConcurrency] = useState(2);
   const [delayMs, setDelayMs] = useState(250);
+  const [maxRetryAttempts, setMaxRetryAttempts] = useState(3);
+  const [retryDelayMs, setRetryDelayMs] = useState(500);
+  const [requestRetryAttempts, setRequestRetryAttempts] = useState(3);
+  const [requestRetryDelayMs, setRequestRetryDelayMs] = useState(500);
   const [page, setPage] = useState(1);
   const [busy, setBusy] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
+  const [networkStatus, setNetworkStatus] = useState('');
+  const [exportingFormat, setExportingFormat] = useState('');
+  const exportInProgressRef = useRef(false);
+
+  const requestWithRecovery = useCallback((request) => withNetworkRetry(request, {
+    maxRetries: requestRetryAttempts,
+    baseDelayMs: requestRetryDelayMs,
+    onStatus: setNetworkStatus,
+  }), [requestRetryAttempts, requestRetryDelayMs]);
+
+  useEffect(() => {
+    const onOffline = () => setNetworkStatus('Network Interrupted');
+    const onOnline = () => setNetworkStatus('Reconnecting');
+    window.addEventListener('offline', onOffline);
+    window.addEventListener('online', onOnline);
+    return () => {
+      window.removeEventListener('offline', onOffline);
+      window.removeEventListener('online', onOnline);
+    };
+  }, []);
 
   const loadJobs = useCallback(async () => {
-    const response = await axios.get('/email-verifier/jobs');
+    const response = await requestWithRecovery((timeout) => axios.get('/email-verifier/jobs', { timeout }));
     const loadedJobs = response.data.jobs || [];
     setJobs(loadedJobs);
     setJob((current) => loadedJobs.find((item) => item._id === current?._id && ACTIVE_STATES.has(item.status))
       || loadedJobs.find((item) => ACTIVE_STATES.has(item.status))
+      || loadedJobs.find((item) => item.status === 'Paused' && item.networkStatus === 'Reconnecting')
       || loadedJobs.find((item) => item._id === current?._id)
       || loadedJobs[0]
       || null);
     return loadedJobs;
-  }, []);
+  }, [requestWithRecovery]);
 
   const loadResults = useCallback(async (jobId, resultPage = 1) => {
     if (!jobId) {
@@ -107,16 +162,19 @@ export default function EmailVerifierDashboard() {
       setPagination({ page: 1, totalPages: 0, total: 0 });
       return;
     }
-    const response = await axios.get(`/email-verifier/jobs/${jobId}/results?page=${resultPage}&limit=100`);
+    const response = await requestWithRecovery((timeout) => axios.get(
+      `/email-verifier/jobs/${jobId}/results?page=${resultPage}&limit=100`,
+      { timeout },
+    ));
     setResults(response.data.results || []);
     setPagination(response.data.pagination || { page: 1, totalPages: 0, total: 0 });
-  }, []);
+  }, [requestWithRecovery]);
 
   useEffect(() => {
     let active = true;
     Promise.all([
-      axios.get('/email-verifier/license'),
-      axios.get('/composition/sending-ip').catch(() => ({ data: { status: 'Unavailable' } })),
+      requestWithRecovery((timeout) => axios.get('/email-verifier/license', { timeout })),
+      requestWithRecovery((timeout) => axios.get('/composition/sending-ip', { timeout })).catch(() => ({ data: { status: 'Unavailable' } })),
     ]).then(([licenseResponse, ipResponse]) => {
       if (!active) return;
       setLicense(licenseResponse.data.license || null);
@@ -127,12 +185,75 @@ export default function EmailVerifierDashboard() {
       if (active) setError(requestError.response?.data?.error || requestError.message || 'Unable to load verifier status.');
     });
     return () => { active = false; };
-  }, []);
+  }, [requestWithRecovery]);
 
   useEffect(() => {
     if (!licenseActive) return;
     loadJobs().catch((requestError) => setError(requestError.response?.data?.error || requestError.message || 'Unable to load verification history.'));
   }, [licenseActive, loadJobs]);
+
+  useEffect(() => {
+    if (!licenseActive) return undefined;
+    const resumeRecoveredJob = async (availableJobs) => {
+      if (recoveringJobRef.current) return;
+      recoveringJobRef.current = true;
+      try {
+        for (const candidate of availableJobs) {
+          if (candidate.status !== 'Pending' || activeImportJobsRef.current.has(candidate._id)) continue;
+          const savedImport = await loadPersistentImportFiles('verifier', candidate._id);
+          if (!savedImport) continue;
+          activeImportJobsRef.current.add(candidate._id);
+          try {
+            setNetworkStatus('Resuming');
+            for (let index = 0; index < savedImport.files.length; index += 1) {
+              const savedFile = savedImport.files[index];
+              await uploadPersistentFile(candidate, savedFile.file, index, savedFile.nextBatchIndex || 0, requestWithRecovery);
+            }
+            await clearPersistentImportFiles('verifier', candidate._id);
+            const started = await requestWithRecovery((timeout) => axios.post(
+              `/email-verifier/jobs/${candidate._id}/start`,
+              {},
+              { timeout },
+            ));
+            setJob(started.data.job);
+            setJobs((current) => current.map((item) => item._id === candidate._id ? started.data.job : item));
+            setNetworkStatus('');
+          } finally {
+            activeImportJobsRef.current.delete(candidate._id);
+          }
+        }
+        const recovered = availableJobs.find((item) => item.status === 'Paused' && item.networkStatus === 'Reconnecting');
+        if (!recovered) return;
+        setNetworkStatus('Resuming');
+        const response = await requestWithRecovery((timeout) => axios.post(
+          `/email-verifier/jobs/${recovered._id}/start`,
+          {},
+          { timeout },
+        ));
+        setJob(response.data.job);
+        setJobs((current) => current.map((item) => item._id === recovered._id ? response.data.job : item));
+        setNetworkStatus('');
+      } catch (requestError) {
+        setNetworkStatus('Network Interrupted');
+        setError(requestError.response?.data?.error || requestError.message || 'Unable to resume the saved verification job.');
+      } finally {
+        recoveringJobRef.current = false;
+      }
+    };
+    const recoverWhenOnline = async () => {
+      if (recoveringJobRef.current) return;
+      try {
+        await resumeRecoveredJob(await loadJobs());
+      } catch (requestError) {
+        setNetworkStatus('Network Interrupted');
+        setError(requestError.response?.data?.error || requestError.message || 'Unable to load saved verification jobs.');
+      }
+    };
+    const onOnline = () => { recoverWhenOnline(); };
+    window.addEventListener('online', onOnline);
+    if (navigator.onLine !== false) resumeRecoveredJob(jobs);
+    return () => window.removeEventListener('online', onOnline);
+  }, [jobs, licenseActive, loadJobs, requestWithRecovery]);
 
   useEffect(() => {
     if (!licenseActive || !job?._id) return;
@@ -142,10 +263,14 @@ export default function EmailVerifierDashboard() {
   useEffect(() => {
     if (!job?._id || !ACTIVE_STATES.has(job.status)) return undefined;
     let stopped = false;
+    let polling = false;
     const timer = setInterval(async () => {
+      if (polling) return;
+      polling = true;
       try {
-        const response = await axios.get(`/email-verifier/jobs/${job._id}`);
+        const response = await requestWithRecovery((timeout) => axios.get(`/email-verifier/jobs/${job._id}`, { timeout }));
         if (stopped) return;
+        setNetworkStatus(response.data.job.networkStatus || '');
         setJob(response.data.job);
         setJobs((current) => current.map((item) => item._id === job._id ? response.data.job : item));
         if (response.data.job.processed !== job.processed) {
@@ -154,21 +279,30 @@ export default function EmailVerifierDashboard() {
           });
         }
       } catch (requestError) {
-        if (!stopped) setError(requestError.response?.data?.error || requestError.message || 'Unable to refresh verification progress.');
+        if (!stopped) {
+          setNetworkStatus('Network Interrupted');
+          setError(requestError.response?.data?.error || requestError.message || 'Unable to refresh verification progress. Saved results are safe; reconnecting will restore this job.');
+        }
+      } finally {
+        polling = false;
       }
     }, 1200);
     return () => {
       stopped = true;
       clearInterval(timer);
     };
-  }, [job?._id, job?.status, job?.processed, page, loadResults]);
+  }, [job?._id, job?.status, job?.processed, page, loadResults, requestWithRecovery]);
 
   const activateLicense = async (event) => {
     event.preventDefault();
     setBusy(true);
     setLicenseError('');
     try {
-      const response = await axios.post('/email-verifier/license/redeem', { key: licenseKey.trim() });
+      const response = await requestWithRecovery((timeout) => axios.post(
+        '/email-verifier/license/redeem',
+        { key: licenseKey.trim() },
+        { timeout },
+      ));
       setLicense(response.data.license);
       setLicenseActive(true);
       setLicenseKey('');
@@ -181,11 +315,15 @@ export default function EmailVerifierDashboard() {
   };
 
   const createJob = async (filename) => {
-    const response = await axios.post('/email-verifier/jobs', {
+    const clientRequestId = createClientRequestId();
+    const response = await requestWithRecovery((timeout) => axios.post('/email-verifier/jobs', {
       filename,
       concurrency: Number(concurrency),
       delayMs: Number(delayMs),
-    });
+      maxRetryAttempts: Number(maxRetryAttempts),
+      retryDelayMs: Number(retryDelayMs),
+      clientRequestId,
+    }, { timeout }));
     const created = response.data.job;
     setJob(created);
     setJobs((current) => [created, ...current.filter((item) => item._id !== created._id)]);
@@ -195,19 +333,28 @@ export default function EmailVerifierDashboard() {
 
   const uploadToJob = async (targetJob, addresses, source) => {
     const uniqueBatch = [];
+    const sendBatch = async (records) => {
+      const batchId = createClientRequestId();
+      await requestWithRecovery((timeout) => axios.post(
+        `/email-verifier/jobs/${targetJob._id}/records`,
+        { records, batchId },
+        { timeout },
+      ));
+    };
     for (let index = 0; index < addresses.length; index += 250) {
       uniqueBatch.push(...addresses.slice(index, index + 250).map((email) => ({ email, source })));
       while (uniqueBatch.length >= 250) {
-        await axios.post(`/email-verifier/jobs/${targetJob._id}/records`, { records: uniqueBatch.splice(0, 250) });
+        await sendBatch(uniqueBatch.splice(0, 250));
       }
     }
-    if (uniqueBatch.length) await axios.post(`/email-verifier/jobs/${targetJob._id}/records`, { records: uniqueBatch });
+    if (uniqueBatch.length) await sendBatch(uniqueBatch);
   };
 
   const startJob = async (targetJob) => {
-    const response = await axios.post(`/email-verifier/jobs/${targetJob._id}/start`);
+    const response = await requestWithRecovery((timeout) => axios.post(`/email-verifier/jobs/${targetJob._id}/start`, {}, { timeout }));
     setJob(response.data.job);
     setJobs((current) => current.map((item) => item._id === targetJob._id ? response.data.job : item));
+    setNetworkStatus('');
     setNotice('Verification started. Progress and results are saved automatically.');
   };
 
@@ -218,7 +365,12 @@ export default function EmailVerifierDashboard() {
     setError('');
     setNotice('');
     try {
-      const response = await axios.post('/email-verifier/verify', { email: singleEmail.trim() });
+      const clientRequestId = createClientRequestId();
+      const response = await requestWithRecovery((timeout) => axios.post(
+        '/email-verifier/verify',
+        { email: singleEmail.trim(), clientRequestId },
+        { timeout },
+      ));
       setSingleEmail('');
       const started = response.data.job;
       setJob(started);
@@ -235,7 +387,7 @@ export default function EmailVerifierDashboard() {
     setCheckingNetwork(true);
     setNetworkDiagnosticsError('');
     try {
-      const response = await axios.get('/email-verifier/network-diagnostics');
+      const response = await requestWithRecovery((timeout) => axios.get('/email-verifier/network-diagnostics', { timeout }));
       setNetworkDiagnostics(response.data.diagnostics || null);
       return response.data.diagnostics || null;
     } catch (requestError) {
@@ -253,8 +405,8 @@ export default function EmailVerifierDashboard() {
     setNotice('');
     try {
       const [licenseResponse, ipResult] = await Promise.all([
-        axios.get('/email-verifier/license'),
-        axios.get('/composition/sending-ip').catch(() => null),
+        requestWithRecovery((timeout) => axios.get('/email-verifier/license', { timeout })),
+        requestWithRecovery((timeout) => axios.get('/composition/sending-ip', { timeout })).catch(() => null),
       ]);
       setLicense(licenseResponse.data.license || null);
       setLicenseActive(Boolean(licenseResponse.data.active));
@@ -274,13 +426,14 @@ export default function EmailVerifierDashboard() {
         || null;
       let latestJob = selectedJob;
       if (selectedJob?._id) {
-        const latestResponse = await axios.get(`/email-verifier/jobs/${selectedJob._id}`);
+        const latestResponse = await requestWithRecovery((timeout) => axios.get(`/email-verifier/jobs/${selectedJob._id}`, { timeout }));
         latestJob = latestResponse.data.job;
         setJob(latestJob);
         setJobs((current) => current.map((item) => item._id === latestJob._id ? latestJob : item));
       } else {
         setJob(null);
       }
+      setNetworkStatus(latestJob?.networkStatus || '');
       await loadResults(latestJob?._id, page);
       setNotice(ipResult
         ? 'Advanced Email Verifier refreshed from the latest saved data. Network diagnostic status is shown separately.'
@@ -324,17 +477,34 @@ export default function EmailVerifierDashboard() {
     setBusy(true);
     setError('');
     setNotice('');
+    let targetJobId = null;
     try {
       const targetJob = await createJob(files.map((file) => file.name).join(', '));
+      targetJobId = targetJob._id;
+      activeImportJobsRef.current.add(targetJob._id);
+      await savePersistentImportFiles('verifier', targetJob._id, files);
       let totalAddresses = 0;
-      for (const file of files) {
-        totalAddresses += await streamFileInBatches(file, (batch) => uploadToJob(targetJob, batch, file.name));
+      const savedImport = await loadPersistentImportFiles('verifier', targetJob._id);
+      for (let index = 0; index < files.length; index += 1) {
+        const savedFile = savedImport.files[index];
+        totalAddresses += await uploadPersistentFile(
+          targetJob,
+          savedFile.file,
+          index,
+          savedFile.nextBatchIndex || 0,
+          requestWithRecovery,
+        );
       }
-      if (!totalAddresses) throw new Error('No email addresses were found in the selected files.');
+      if (!totalAddresses) {
+        await clearPersistentImportFiles('verifier', targetJob._id);
+        throw new Error('No email addresses were found in the selected files.');
+      }
+      await clearPersistentImportFiles('verifier', targetJob._id);
       await startJob(targetJob);
     } catch (requestError) {
       setError(requestError.response?.data?.error || requestError.message || 'Unable to import selected files.');
     } finally {
+      if (targetJobId) activeImportJobsRef.current.delete(targetJobId);
       setBusy(false);
     }
   };
@@ -342,7 +512,7 @@ export default function EmailVerifierDashboard() {
   const runAction = async (action) => {
     if (!job?._id) return;
     try {
-      const response = await axios.post(`/email-verifier/jobs/${job._id}/${action}`);
+      const response = await requestWithRecovery((timeout) => axios.post(`/email-verifier/jobs/${job._id}/${action}`, {}, { timeout }));
       setJob(response.data.job);
       setJobs((current) => current.map((item) => item._id === job._id ? response.data.job : item));
     } catch (requestError) {
@@ -351,19 +521,49 @@ export default function EmailVerifierDashboard() {
   };
 
   const exportResults = async (format) => {
-    if (!job?._id) return;
+    if (!job?._id || exportInProgressRef.current) return;
+    exportInProgressRef.current = true;
+    setExportingFormat(format);
+    setError('');
+    setNotice(`Preparing ${format.toUpperCase()} export…`);
     try {
-      const response = await axios.get(`/email-verifier/jobs/${job._id}/export?format=${format}`, { responseType: 'blob' });
+      const response = await withNetworkRetry(
+        (timeout) => axios.get(`/email-verifier/jobs/${job._id}/export?format=${format}`, {
+          responseType: 'blob',
+          timeout: Math.max(timeout, 120000),
+        }),
+        {
+          maxRetries: requestRetryAttempts,
+          baseDelayMs: requestRetryDelayMs,
+          timeoutMs: 120000,
+          onStatus: setNetworkStatus,
+        },
+      );
       saveBlob(response.data, `email-verification-results.${format}`);
+      setNetworkStatus('');
+      setNotice(`${format.toUpperCase()} download started.`);
     } catch (requestError) {
-      setError(requestError.response?.data?.error || requestError.message || 'Unable to export verification results.');
+      let exportError = requestError.response?.data?.error;
+      if (!exportError && requestError.response?.data instanceof Blob) {
+        try {
+          const responseText = await requestError.response.data.text();
+          exportError = JSON.parse(responseText).error;
+        } catch {
+          exportError = '';
+        }
+      }
+      setNotice('');
+      setError(exportError || requestError.message || 'Unable to export verification results.');
+    } finally {
+      exportInProgressRef.current = false;
+      setExportingFormat('');
     }
   };
 
   const deleteJob = async () => {
     if (!job?._id || !window.confirm('Delete this verification job and its results?')) return;
     try {
-      await axios.delete(`/email-verifier/jobs/${job._id}`);
+      await requestWithRecovery((timeout) => axios.delete(`/email-verifier/jobs/${job._id}`, { timeout }));
       const remaining = jobs.filter((item) => item._id !== job._id);
       setJobs(remaining);
       setJob(remaining[0] || null);
@@ -399,6 +599,7 @@ export default function EmailVerifierDashboard() {
   const duplicatesRemoved = Number.isFinite(job?.duplicatesRemoved) ? job.duplicatesRemoved : '—';
   const active = Boolean(job && ACTIVE_STATES.has(job.status));
   const remaining = Math.max(0, (job?.total || 0) - (job?.processed || 0));
+  const taskStatusLabel = job?.networkStatus || networkStatus || job?.status || 'Idle';
 
   return (
     <div className="space-y-5">
@@ -436,7 +637,7 @@ export default function EmailVerifierDashboard() {
         </div>
       </section>
 
-      {(error || notice) && <p role={error ? 'alert' : 'status'} className={`rounded p-3 text-sm ${error ? 'bg-red-50 text-red-800' : 'bg-blue-50 text-blue-900'}`}>{error || notice}</p>}
+      {(error || notice || networkStatus) && <p role={error ? 'alert' : 'status'} className={`rounded p-3 text-sm ${error ? 'bg-red-50 text-red-800' : networkStatus ? 'bg-amber-50 text-amber-900' : 'bg-blue-50 text-blue-900'}`}>{networkStatus ? `${networkStatus} · saved verification results are preserved.` : error || notice}</p>}
 
       <section className="grid gap-4 lg:grid-cols-2">
         <form onSubmit={verifySingle} className="space-y-3 rounded-xl border bg-white p-4 shadow-sm">
@@ -454,6 +655,18 @@ export default function EmailVerifierDashboard() {
             <label className="text-xs">Delay per domain
               <select value={delayMs} onChange={(event) => setDelayMs(event.target.value)} className="ml-2 rounded border px-2 py-1">{[[0, 'No delay'], [250, '250 ms'], [500, '500 ms'], [1000, '1 second']].map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select>
             </label>
+            <label className="text-xs">Maximum DNS retries
+              <select value={maxRetryAttempts} onChange={(event) => setMaxRetryAttempts(Number(event.target.value))} className="ml-2 rounded border px-2 py-1">{[0, 1, 2, 3, 5, 10].map((value) => <option key={value} value={value}>{value}</option>)}</select>
+            </label>
+            <label className="text-xs">Retry interval
+              <select value={retryDelayMs} onChange={(event) => setRetryDelayMs(Number(event.target.value))} className="ml-2 rounded border px-2 py-1">{[[100, '100 ms'], [250, '250 ms'], [500, '500 ms'], [1000, '1 second'], [2000, '2 seconds'], [5000, '5 seconds']].map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select>
+            </label>
+            <label className="text-xs">Request retries
+              <select value={requestRetryAttempts} onChange={(event) => setRequestRetryAttempts(Number(event.target.value))} className="ml-2 rounded border px-2 py-1">{[0, 1, 2, 3, 5].map((value) => <option key={value} value={value}>{value}</option>)}</select>
+            </label>
+            <label className="text-xs">Request retry delay
+              <select value={requestRetryDelayMs} onChange={(event) => setRequestRetryDelayMs(Number(event.target.value))} className="ml-2 rounded border px-2 py-1">{[[250, '250 ms'], [500, '500 ms'], [1000, '1 second'], [2000, '2 seconds'], [5000, '5 seconds']].map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select>
+            </label>
             <button disabled={busy || !paste.trim()} onClick={() => startBulk(extractAddressCandidates(paste), 'Pasted email list', 'Pasted input')} className="rounded bg-green-700 px-3 py-2 text-sm text-white disabled:opacity-50">{busy ? 'Working…' : 'Verify Pasted List'}</button>
             <button disabled={busy} onClick={() => fileInputRef.current?.click()} className="rounded border px-3 py-2 text-sm disabled:opacity-50">Import CSV/TXT</button>
             <input ref={fileInputRef} type="file" accept=".csv,.txt,text/csv,text/plain" multiple hidden onChange={importFiles} />
@@ -463,14 +676,14 @@ export default function EmailVerifierDashboard() {
 
       <section className="rounded-xl border bg-white p-4 shadow-sm">
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <div><h3 className="font-bold">Verification progress and history</h3><p className="text-sm text-gray-600">{job?.filename || 'No verification selected'} · {job?.status || 'Idle'}</p></div>
+          <div><h3 className="font-bold">Verification progress and history</h3><p className="text-sm text-gray-600">{job?.filename || 'No verification selected'} · {taskStatusLabel}</p></div>
           <div className="flex flex-wrap gap-2">
             {job?.status === 'Pending' && job?.total > 0 && <button onClick={() => startJob(job)} disabled={busy} className="rounded border px-3 py-2 text-sm disabled:opacity-40">Start saved job</button>}
             {job?.status === 'Processing' && <button onClick={() => runAction('pause')} className="rounded border px-3 py-2 text-sm">Pause</button>}
             {['Paused', 'Failed'].includes(job?.status) && <button onClick={() => runAction('resume')} className="rounded border px-3 py-2 text-sm">Resume</button>}
             <button disabled={!active || busy} onClick={() => runAction('cancel')} className="rounded border border-red-300 px-3 py-2 text-sm text-red-700 disabled:opacity-40">Cancel</button>
-            <button disabled={!job?._id} onClick={() => exportResults('csv')} className="rounded border px-3 py-2 text-sm disabled:opacity-40">Export CSV</button>
-            <button disabled={!job?._id} onClick={() => exportResults('txt')} className="rounded border px-3 py-2 text-sm disabled:opacity-40">Export TXT</button>
+            <button disabled={!job?._id || Boolean(exportingFormat)} onClick={() => exportResults('csv')} className="rounded border px-3 py-2 text-sm disabled:opacity-40">{exportingFormat === 'csv' ? 'Preparing CSV…' : 'Export CSV'}</button>
+            <button disabled={!job?._id || Boolean(exportingFormat)} onClick={() => exportResults('txt')} className="rounded border px-3 py-2 text-sm disabled:opacity-40">{exportingFormat === 'txt' ? 'Preparing TXT…' : 'Export TXT'}</button>
             <button disabled={!job?._id || active} onClick={deleteJob} className="rounded border px-3 py-2 text-sm disabled:opacity-40">Delete</button>
           </div>
         </div>

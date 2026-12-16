@@ -108,6 +108,57 @@ afterEach(() => {
 });
 
 describe('EmailDashboard failed recipient export', () => {
+  it('restores a normalized active job and paginates recipient records', async () => {
+    const activeJob = {
+      _id: 'normalized-job',
+      channel: 'email',
+      status: 'Processing',
+      recipientStorageVersion: 2,
+      totalRecipients: 205,
+      pendingCount: 205,
+      createdAt: '2026-01-03T00:00:00.000Z',
+    };
+    axios.get.mockImplementation(async (url) => {
+      if (url === '/composition/sending-jobs') return { data: { jobs: [activeJob] } };
+      if (url === '/composition/sending-jobs/normalized-job') return { data: { job: activeJob } };
+      if (url === '/composition/sending-jobs/normalized-job/failed-recipients') return { data: { recipients: [] } };
+      if (url.startsWith('/composition/sending-jobs/normalized-job/recipients?')) {
+        const page = Number(new URLSearchParams(url.split('?')[1]).get('page'));
+        const index = (page - 1) * 100;
+        return {
+          data: {
+            page,
+            limit: 100,
+            count: 205,
+            totalPages: 3,
+            recipients: Array.from({ length: Math.min(100, 205 - index) }, (_, offset) => ({
+              recipient: `normalized${index + offset}@example.com`,
+              status: 'Queued',
+            })),
+          },
+        };
+      }
+      if (url === '/api/auth/profile') return { data: { user: { id: 'user-1' } } };
+      if (url === '/email/settings') return { data: { settings: { smtp: [] } } };
+      if (url === '/email/logs' || url === '/email/smtp-logs') {
+        return { data: { logs: [], pagination: { total: 0, page: 1, limit: 25, totalPages: 0 } } };
+      }
+      throw new Error(`Unexpected GET ${url}`);
+    });
+    vi.stubGlobal('React', React);
+    render(createElement(EmailDashboard));
+
+    await waitFor(() => expect(axios.get).toHaveBeenCalledWith('/composition/sending-jobs/normalized-job'), { timeout: 10000 });
+    await waitFor(() => expect(axios.get).toHaveBeenCalledWith('/composition/sending-jobs/normalized-job/recipients?page=1&limit=100'), { timeout: 10000 });
+    await waitFor(() => expect(screen.getByText('normalized0@example.com')).toBeTruthy(), { timeout: 10000 });
+    expect(axios.get).toHaveBeenCalledWith('/composition/sending-jobs/normalized-job/recipients?page=1&limit=100');
+    expect(screen.getByText(/205 total · Page 1 of 3/)).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Next recipient page' }));
+    await waitFor(() => expect(screen.getByText('normalized100@example.com')).toBeTruthy(), { timeout: 10000 });
+    expect(axios.get).toHaveBeenCalledWith('/composition/sending-jobs/normalized-job/recipients?page=2&limit=100');
+  });
+
   it('selects separate jobs, downloads TXT, and clears only after confirmation', async () => {
     vi.spyOn(window, 'confirm').mockReturnValue(false);
     const downloadClick = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
