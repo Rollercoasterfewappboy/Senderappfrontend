@@ -103,8 +103,19 @@ export default function EmailDashboard() {
   const [liveActivities, setLiveActivities] = useState([]);
   const [jobMetrics, setJobMetrics] = useState(null);
   const [currentJobId, setCurrentJobId] = useState(null);
+  const [sendingJobs, setSendingJobs] = useState([]);
+  const [failedRecipientsJobId, setFailedRecipientsJobId] = useState('');
+  const [failedRecipients, setFailedRecipients] = useState([]);
+  const [loadingFailedRecipients, setLoadingFailedRecipients] = useState(false);
+  const [failedRecipientsError, setFailedRecipientsError] = useState('');
+  const [clearingFailedRecipients, setClearingFailedRecipients] = useState(false);
+  const failedRecipientsJobIdRef = useRef('');
   const sendInFlightRef = useRef(false);
   const sendIdempotencyRef = useRef(null);
+
+  useEffect(() => {
+    failedRecipientsJobIdRef.current = failedRecipientsJobId;
+  }, [failedRecipientsJobId]);
 
   useEffect(() => {
     fetchSettings();
@@ -150,6 +161,11 @@ export default function EmailDashboard() {
 
         socket.on('email-send-start', (data) => {
           setCurrentJobId(data.jobId);
+          setFailedRecipientsJobId(data.jobId);
+          setSendingJobs((previous) => [
+            { _id: data.jobId, channel: 'email', status: 'Processing', createdAt: new Date().toISOString() },
+            ...previous.filter((job) => String(job._id) !== String(data.jobId)),
+          ].slice(0, 100));
           sendInFlightRef.current = true;
           setJobMetrics((previous) => ({ ...previous, ...data }));
           setQueuedTotal(data.total || 0);
@@ -169,11 +185,28 @@ export default function EmailDashboard() {
           setRemainingCount(typeof data.remaining === 'number' ? data.remaining : Math.max(0, (data.total || 0) - ((data.successful || 0) + (data.failed || 0))));
           if (data.last) {
             setLiveActivities((prev) => upsertEmailActivities(prev, [toEmailActivity(data.last)]));
+            const failedAddress = data.last.status === 'Failed' && (data.last.email || data.last.recipient);
+            if (failedAddress && String(data.jobId) === String(failedRecipientsJobIdRef.current)) {
+              setFailedRecipients((previous) => previous.some((address) => address.toLowerCase() === failedAddress.toLowerCase())
+                ? previous
+                : [...previous, failedAddress]);
+            }
+          }
+        });
+
+        socket.on('email-failed-recipients-cleared', (data) => {
+          if (String(data.jobId) === String(failedRecipientsJobIdRef.current)) {
+            setFailedRecipients(data.recipients || []);
           }
         });
 
         socket.on('email-send-complete', (data) => {
           setJobMetrics((previous) => ({ ...previous, ...data }));
+          setSendingJobs((previous) => previous.map((job) => (
+            String(job._id) === String(data.jobId)
+              ? { ...job, status: data.operationState || 'Completed' }
+              : job
+          )));
           setQueuedTotal(data.total || 0);
           setSentCount(data.successful || 0);
           setFailedCount(data.failed || 0);
@@ -185,6 +218,11 @@ export default function EmailDashboard() {
 
         socket.on('email-send-cancelled', (data) => {
           setJobMetrics((previous) => ({ ...previous, ...data }));
+          setSendingJobs((previous) => previous.map((job) => (
+            String(job._id) === String(data.jobId)
+              ? { ...job, status: data.operationState || 'Cancelled' }
+              : job
+          )));
           setQueuedTotal(data.total || 0);
           setSentCount(data.successful || 0);
           setFailedCount(data.failed || 0);
@@ -211,10 +249,16 @@ export default function EmailDashboard() {
     let cancelled = false;
     axios.get('/composition/sending-jobs').then((response) => {
       if (cancelled) return;
-      const activeJob = (response.data?.jobs || []).find((job) =>
-        job.channel === 'email' &&
+      const emailJobs = (response.data?.jobs || []).filter((job) => job.channel === 'email');
+      setSendingJobs(emailJobs);
+      const activeJob = emailJobs.find((job) =>
         ['Pending', 'Queued', 'Processing', 'Paused', 'Cancellation Requested'].includes(job.status)
       );
+      setFailedRecipientsJobId((selectedId) => (
+        emailJobs.some((job) => String(job._id) === String(selectedId))
+          ? selectedId
+          : String((activeJob || emailJobs[0])?._id || '')
+      ));
       if (activeJob) {
         sendInFlightRef.current = true;
         setCurrentJobId(activeJob._id);
@@ -229,6 +273,48 @@ export default function EmailDashboard() {
     });
     return () => { cancelled = true; };
   }, []);
+
+  useEffect(() => {
+    if (!failedRecipientsJobId) {
+      setFailedRecipients([]);
+      setFailedRecipientsError('');
+      return undefined;
+    }
+
+    let stopped = false;
+    let polling = false;
+    setFailedRecipients([]);
+    setFailedRecipientsError('');
+    const loadFailedRecipients = async (showLoading = false) => {
+      if (stopped || polling) return;
+      polling = true;
+      if (showLoading) setLoadingFailedRecipients(true);
+      try {
+        const response = await axios.get(`/composition/sending-jobs/${failedRecipientsJobId}/failed-recipients`);
+        if (!stopped) {
+          setFailedRecipients(response.data?.recipients || []);
+          setFailedRecipientsError('');
+        }
+      } catch (error) {
+        if (!stopped) {
+          console.warn('[EmailDashboard] Failed to load failed recipients:', error?.message || error);
+          setFailedRecipientsError('Unable to load failed recipients for this sending job.');
+        }
+      } finally {
+        polling = false;
+        if (showLoading && !stopped) setLoadingFailedRecipients(false);
+      }
+    };
+
+    loadFailedRecipients(true);
+    const timer = currentJobId === failedRecipientsJobId
+      ? setInterval(() => loadFailedRecipients(), 3000)
+      : null;
+    return () => {
+      stopped = true;
+      if (timer) clearInterval(timer);
+    };
+  }, [failedRecipientsJobId, currentJobId]);
 
   useEffect(() => {
     if (!currentJobId) return undefined;
@@ -489,6 +575,16 @@ export default function EmailDashboard() {
         backgroundJobQueued = true;
         sendIdempotencyRef.current = null;
         setCurrentJobId(response.data.jobId);
+        setFailedRecipientsJobId(response.data.jobId);
+        setSendingJobs((previous) => [
+          {
+            _id: response.data.jobId,
+            channel: 'email',
+            status: response.data.status || 'Queued',
+            createdAt: new Date().toISOString(),
+          },
+          ...previous.filter((job) => String(job._id) !== String(response.data.jobId)),
+        ].slice(0, 100));
         const operationState = response.data.operationState === 'Ready'
           ? (['Completed', 'Failed', 'Cancelled', 'Partially Cancelled'].includes(response.data.status) ? response.data.status : 'Sending')
           : response.data.operationState || 'Sending';
@@ -622,6 +718,47 @@ export default function EmailDashboard() {
     fetchSmtpLogs(smtpPage, smtpLimit);
   };
 
+  const downloadFailedRecipients = async () => {
+    if (!failedRecipientsJobId) return;
+    try {
+      const response = await axios.get(
+        `/composition/sending-jobs/${failedRecipientsJobId}/failed-recipients.txt`,
+        { responseType: 'blob' },
+      );
+      const url = window.URL.createObjectURL(new Blob([response.data], { type: 'text/plain;charset=utf-8' }));
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = `failed-recipients-${failedRecipientsJobId}.txt`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      window.URL.revokeObjectURL(url);
+    } catch (error) {
+      console.error('[EmailDashboard] Failed to download failed recipients:', error?.message || error);
+      toast.error('Unable to download failed recipients.');
+    }
+  };
+
+  const clearFailedRecipients = async () => {
+    if (!failedRecipientsJobId || !window.confirm(
+      `Clear ${failedRecipients.length} failed recipient${failedRecipients.length === 1 ? '' : 's'} from this job's export list? Sending history and Failed statuses will be preserved.`,
+    )) return;
+    setClearingFailedRecipients(true);
+    try {
+      const response = await axios.post(
+        `/composition/sending-jobs/${failedRecipientsJobId}/failed-recipients/clear`,
+      );
+      setFailedRecipients(response.data?.recipients || []);
+      setFailedRecipientsError('');
+      toast.success('Failed recipient list cleared. Sending history was preserved.');
+    } catch (error) {
+      console.error('[EmailDashboard] Failed to clear failed recipients:', error?.message || error);
+      toast.error(error?.response?.data?.error || 'Unable to clear failed recipients.');
+    } finally {
+      setClearingFailedRecipients(false);
+    }
+  };
+
   const setLogTab = (tab) => {
     setActiveLogTab(tab);
   };
@@ -688,6 +825,61 @@ export default function EmailDashboard() {
             subjectMode={settings?.subjectMode || 'Manual'}
             fromNameSelectionMode={settings?.fromNameSelectionMode || settings?.fromEmailSelectionMode || 'Manual'}
           />
+
+          <section className="mt-6 rounded border bg-white p-4" aria-labelledby="failed-recipients-heading">
+            <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
+              <div className="min-w-0 flex-1">
+                <h2 id="failed-recipients-heading" className="text-sm font-semibold">Failed Recipients</h2>
+                <label htmlFor="failed-recipients-job" className="mt-2 block text-xs text-gray-600">
+                  Sending job
+                </label>
+                <select
+                  id="failed-recipients-job"
+                  aria-label="Failed recipients sending job"
+                  value={failedRecipientsJobId}
+                  onChange={(event) => setFailedRecipientsJobId(event.target.value)}
+                  disabled={sendingJobs.length === 0}
+                  className="mt-1 w-full rounded border border-gray-300 bg-white px-2 py-2 text-sm sm:max-w-xl"
+                >
+                  {sendingJobs.length === 0 ? (
+                    <option value="">No email sending jobs</option>
+                  ) : sendingJobs.map((job) => (
+                    <option key={job._id} value={job._id}>
+                      {job.createdAt ? new Date(job.createdAt).toLocaleString() : 'Sending job'} · {job.status || 'Unknown'} · {String(job._id).slice(-8)}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={downloadFailedRecipients}
+                  disabled={!failedRecipientsJobId || loadingFailedRecipients || !!failedRecipientsError}
+                  className="rounded bg-gray-800 px-3 py-2 text-sm text-white disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  Download Failed TXT
+                </button>
+                <button
+                  type="button"
+                  onClick={clearFailedRecipients}
+                  disabled={!failedRecipients.length || loadingFailedRecipients || clearingFailedRecipients}
+                  className="rounded bg-red-600 px-3 py-2 text-sm text-white disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  {clearingFailedRecipients ? 'Clearing...' : 'Clear Failed List'}
+                </button>
+              </div>
+            </div>
+            <p className="mt-2 text-xs text-gray-600">
+              {failedRecipientsError || (loadingFailedRecipients
+                ? 'Loading failed recipients...'
+                : `${failedRecipients.length} final failed recipient${failedRecipients.length === 1 ? '' : 's'}. Successful, processing, and retrying recipients are excluded. Clearing this list preserves sending history.`)}
+            </p>
+            {failedRecipients.length > 0 && (
+              <ul className="mt-2 max-h-32 overflow-y-auto text-xs text-red-700">
+                {failedRecipients.map((address) => <li key={address}>{address}</li>)}
+              </ul>
+            )}
+          </section>
           
           {/* Live sending progress */}
           {queuedTotal > 0 && (

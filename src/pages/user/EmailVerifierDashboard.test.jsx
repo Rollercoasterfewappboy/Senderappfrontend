@@ -47,6 +47,39 @@ describe('EmailVerifierDashboard', () => {
     await waitFor(() => expect(axios.get).toHaveBeenCalledWith('/email-verifier/jobs'));
   });
 
+  it('displays the verified verifier egress separately from the authorized Sending IP', async () => {
+    axios.get.mockImplementation((path) => {
+      if (path === '/email-verifier/license') {
+        return Promise.resolve({ data: { active: true, license: { licenseType: 'Lifetime' } } });
+      }
+      if (path === '/composition/sending-ip') {
+        return Promise.resolve({ data: { status: 'Authorized', ip: '1.1.1.1' } });
+      }
+      if (path === '/email-verifier/jobs') return Promise.resolve({ data: { jobs: [] } });
+      if (path === '/email-verifier/network-diagnostics') {
+        return Promise.resolve({
+          data: {
+            diagnostics: {
+              authorizedSendingIp: '1.1.1.1',
+              verifierHttpEgressIp: '8.8.8.8',
+              dnsResolverAddresses: ['10.0.0.2'],
+              matchesAuthorizedSendingIp: false,
+              egressCheckProvider: 'api.ipify.org',
+            },
+          },
+        });
+      }
+      return Promise.resolve({ data: {} });
+    });
+
+    render(<MemoryRouter><EmailVerifierDashboard /></MemoryRouter>);
+    fireEvent.click(await screen.findByRole('button', { name: 'Check verifier egress IP' }));
+
+    expect(await screen.findByText('8.8.8.8')).toBeTruthy();
+    expect(screen.getByText('Does not match')).toBeTruthy();
+    expect(screen.getByText('10.0.0.2')).toBeTruthy();
+  });
+
   it('shows the one-time license activation flow when no verifier license is active', async () => {
     axios.get.mockImplementation((path) => Promise.resolve({
       data: path === '/email-verifier/license'
@@ -93,6 +126,57 @@ describe('EmailVerifierDashboard', () => {
     expect(await screen.findByText('Imported: 5')).toBeTruthy();
     expect(screen.getByText('Duplicates removed: 2')).toBeTruthy();
     expect(screen.getByText('Unique to process: 3')).toBeTruthy();
+  });
+
+  it('shows Domain Verified separately from unconfirmed mailbox existence', async () => {
+    const savedJob = {
+      _id: 'job-valid',
+      filename: 'contacts.csv',
+      status: 'Completed',
+      total: 1,
+      processed: 1,
+      valid: 1,
+      invalid: 0,
+      catchAll: 0,
+      risky: 0,
+      unknown: 0,
+    };
+    axios.get.mockImplementation((path) => {
+      if (path === '/email-verifier/license') {
+        return Promise.resolve({ data: { active: true, license: { licenseType: 'Lifetime' } } });
+      }
+      if (path === '/composition/sending-ip') return Promise.resolve({ data: { status: 'Authorized' } });
+      if (path === '/email-verifier/jobs') return Promise.resolve({ data: { jobs: [savedJob] } });
+      if (path.startsWith('/email-verifier/jobs/job-valid/results')) {
+        return Promise.resolve({
+          data: {
+            results: [{
+              _id: 'result-1',
+              originalEmail: 'person@example.com',
+              status: 'Valid',
+              verificationLevel: 'Domain Verified',
+              mailboxExistence: 'Unconfirmed',
+              domainStatus: 'Valid',
+              dnsStatus: 'Resolved',
+              mxStatus: 'Valid MX Found',
+              confidence: 'Medium',
+              reason: 'Valid syntax and MX mail routing were established. Individual mailbox existence remains unconfirmed.',
+              dnsRecords: { a: [], aaaa: [], cname: [] },
+              mxRecords: [{ exchange: 'mx.example.com', priority: 10 }],
+            }],
+            pagination: { page: 1, totalPages: 1, total: 1 },
+          },
+        });
+      }
+      return Promise.resolve({ data: { job: savedJob } });
+    });
+
+    render(<MemoryRouter><EmailVerifierDashboard /></MemoryRouter>);
+
+    await waitFor(() => expect(axios.get).toHaveBeenCalledWith(expect.stringMatching(/\/email-verifier\/jobs\/job-valid\/results\?/)));
+    expect(await screen.findByText('Domain Verified')).toBeTruthy();
+    expect(screen.getByText('Unconfirmed')).toBeTruthy();
+    expect(screen.getByText(/individual mailbox existence remains unconfirmed/i)).toBeTruthy();
   });
 
   it('reloads latest active job progress and results without starting another job', async () => {

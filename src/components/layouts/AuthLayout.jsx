@@ -63,7 +63,7 @@ export default function AuthLayout({ children }) {
           <div className="relative z-10 max-w-3xl">
             <div className="mb-6">
               <h2 className="text-3xl sm:text-4xl lg:text-5xl font-extrabold leading-tight">InboxGuaranteed</h2>
-              <p className="mt-4 text-base sm:text-lg text-gray-300 max-w-2xl">Reliable, high-performance, and secure email and SMS delivery built for teams and businesses. Create rich, responsive HTML emails, personalize messages at scale, and seamlessly integrate with your preferred delivery provider for maximum flexibility and control.</p>
+              <p className="mt-4 text-base sm:text-lg text-gray-300 max-w-2xl">Reliable, high-performance email and SMS delivery, Email Sorter Pro Max with automatic duplicate removal, and Advanced Email Verifier with duplicate removal. Create responsive HTML emails, personalize messages at scale, and integrate your preferred delivery provider for maximum flexibility and control—all in one powerful 4-in-1 application.</p>
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-6 mt-8">

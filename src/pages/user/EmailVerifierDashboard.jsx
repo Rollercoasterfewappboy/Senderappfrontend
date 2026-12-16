@@ -71,6 +71,10 @@ export default function EmailVerifierDashboard() {
   const [licenseError, setLicenseError] = useState('');
   const [contactMessageVisible, setContactMessageVisible] = useState(false);
   const [sendingIpStatus, setSendingIpStatus] = useState('Loading');
+  const [sendingIp, setSendingIp] = useState(null);
+  const [networkDiagnostics, setNetworkDiagnostics] = useState(null);
+  const [networkDiagnosticsError, setNetworkDiagnosticsError] = useState('');
+  const [checkingNetwork, setCheckingNetwork] = useState(false);
   const [jobs, setJobs] = useState([]);
   const [job, setJob] = useState(null);
   const [results, setResults] = useState([]);
@@ -118,6 +122,7 @@ export default function EmailVerifierDashboard() {
       setLicense(licenseResponse.data.license || null);
       setLicenseActive(Boolean(licenseResponse.data.active));
       setSendingIpStatus(ipResponse.data.status || 'Not Registered');
+      setSendingIp(ipResponse.data.ip || null);
     }).catch((requestError) => {
       if (active) setError(requestError.response?.data?.error || requestError.message || 'Unable to load verifier status.');
     });
@@ -226,6 +231,22 @@ export default function EmailVerifierDashboard() {
     }
   };
 
+  const checkVerifierNetwork = async () => {
+    setCheckingNetwork(true);
+    setNetworkDiagnosticsError('');
+    try {
+      const response = await axios.get('/email-verifier/network-diagnostics');
+      setNetworkDiagnostics(response.data.diagnostics || null);
+      return response.data.diagnostics || null;
+    } catch (requestError) {
+      const message = requestError.response?.data?.error || requestError.message || 'Unable to verify verifier service egress.';
+      setNetworkDiagnosticsError(message);
+      return null;
+    } finally {
+      setCheckingNetwork(false);
+    }
+  };
+
   const reloadVerifier = async () => {
     setRefreshing(true);
     setError('');
@@ -238,12 +259,14 @@ export default function EmailVerifierDashboard() {
       setLicense(licenseResponse.data.license || null);
       setLicenseActive(Boolean(licenseResponse.data.active));
       setSendingIpStatus(ipResult?.data?.status || 'Unavailable');
+      setSendingIp(ipResult?.data?.ip || null);
 
       if (!licenseResponse.data.active) {
         setNotice('Verifier status refreshed. An active license is required to load verification history.');
         return;
       }
 
+      await checkVerifierNetwork();
       const loadedJobs = await loadJobs();
       const selectedJob = loadedJobs.find((item) => ACTIVE_STATES.has(item.status))
         || loadedJobs.find((item) => item._id === job?._id)
@@ -260,7 +283,7 @@ export default function EmailVerifierDashboard() {
       }
       await loadResults(latestJob?._id, page);
       setNotice(ipResult
-        ? 'Advanced Email Verifier refreshed from the latest saved data.'
+        ? 'Advanced Email Verifier refreshed from the latest saved data. Network diagnostic status is shown separately.'
         : 'Verifier data refreshed; Sending IP status is currently unavailable.');
     } catch (requestError) {
       setError(requestError.response?.data?.error || requestError.message || 'Unable to reload verifier data.');
@@ -390,15 +413,26 @@ export default function EmailVerifierDashboard() {
       </header>
 
       <section className="rounded-xl border bg-white p-4 shadow-sm">
-        <h3 className="font-bold">Verification Diagnostics</h3>
-        <p className="mt-1 text-xs text-gray-600">Mailbox verification uses DNS evidence; SMTP recipient probing and message delivery are not performed.</p>
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h3 className="font-bold">Verification Diagnostics</h3>
+            <p className="mt-1 text-xs text-gray-600">Mailbox checks use DNS evidence. SMTP recipient probing and message delivery are not performed.</p>
+          </div>
+          <button type="button" onClick={checkVerifierNetwork} disabled={checkingNetwork} className="rounded border px-3 py-2 text-sm disabled:opacity-50">
+            {checkingNetwork ? 'Checking egress…' : 'Check verifier egress IP'}
+          </button>
+        </div>
+        <p className="mt-2 text-xs text-gray-600">Checking egress contacts api.ipify.org. It reports this verifier service’s HTTPS egress, not the user’s SMTP egress or the DNS resolver’s public egress.</p>
+        {networkDiagnosticsError && <p role="alert" className="mt-2 text-sm text-amber-800">{networkDiagnosticsError} DNS/MX verification continues independently.</p>}
         <div className="mt-3 grid grid-cols-2 gap-2 text-sm sm:grid-cols-3 lg:grid-cols-4">
-          <div className="rounded bg-gray-50 p-2"><div className="text-xs text-gray-500">Authorized Sending IP</div><div>{sendingIpStatus} · <Link className="underline" to="/settings/sending-ip">Manage</Link></div></div>
-          <div className="rounded bg-gray-50 p-2"><div className="text-xs text-gray-500">Outbound source IP</div><div>Not used / not verified</div></div>
+          <div className="rounded bg-gray-50 p-2"><div className="text-xs text-gray-500">Authorized Sending IP</div><div>{sendingIpStatus}{sendingIp ? ` · ${sendingIp}` : ''} · <Link className="underline" to="/settings/sending-ip">Manage</Link></div></div>
+          <div className="rounded bg-gray-50 p-2"><div className="text-xs text-gray-500">Verifier HTTPS egress IP</div><div>{networkDiagnostics?.verifierHttpEgressIp || (networkDiagnosticsError ? 'Check failed' : 'Not checked')}</div></div>
+          <div className="rounded bg-gray-50 p-2"><div className="text-xs text-gray-500">Egress / authorized IP match</div><div>{networkDiagnostics?.matchesAuthorizedSendingIp === true ? 'Matches' : networkDiagnostics?.matchesAuthorizedSendingIp === false ? 'Does not match' : 'Not determined'}</div></div>
           {[25, 465, 587, 2525].map((port) => <div key={port} className="rounded bg-gray-50 p-2"><div className="text-xs text-gray-500">Port {port}</div><div>Not Tested</div></div>)}
-          <div className="rounded bg-gray-50 p-2"><div className="text-xs text-gray-500">DNS resolver</div><div>Queried per domain</div></div>
-          <div className="rounded bg-gray-50 p-2"><div className="text-xs text-gray-500">Provider mailbox API</div><div>Not configured</div></div>
-          <div className="rounded bg-gray-50 p-2"><div className="text-xs text-gray-500">Verification method</div><div>Passive DNS/MX</div></div>
+          <div className="rounded bg-gray-50 p-2"><div className="text-xs text-gray-500">Configured DNS resolver address(es)</div><div>{networkDiagnostics?.dnsResolverAddresses?.join(', ') || 'Not queried by diagnostic'}</div></div>
+          <div className="rounded bg-gray-50 p-2"><div className="text-xs text-gray-500">Provider mailbox API</div><div>Not configured; no generic public mailbox-existence API</div></div>
+          <div className="rounded bg-gray-50 p-2"><div className="text-xs text-gray-500">Catch-all</div><div>Unknown without reliable provider evidence</div></div>
+          <div className="rounded bg-gray-50 p-2"><div className="text-xs text-gray-500">Verification method</div><div>Syntax + DNS/MX</div></div>
         </div>
       </section>
 
@@ -457,11 +491,13 @@ export default function EmailVerifierDashboard() {
 
       <section className="overflow-hidden rounded-xl border bg-white shadow-sm">
         <div className="overflow-auto">
-          <table className="min-w-[1900px] w-full text-left text-xs">
-            <thead className="bg-gray-50"><tr>{['Email', 'Status', 'Mailbox', 'Domain', 'DNS', 'A / AAAA / CNAME', 'MX', 'Mail server DNS', 'Provider', 'Disposable', 'Role-based', 'Catch-all', 'SMTP / Ports', 'Sending IP used', 'Reason', 'Confidence', 'Verified at'].map((heading) => <th key={heading} className="p-2">{heading}</th>)}</tr></thead>
+          <table className="min-w-[2000px] w-full text-left text-xs">
+            <thead className="bg-gray-50"><tr>{['Email', 'Status', 'Verification level', 'Mailbox', 'Domain', 'DNS', 'A / AAAA / CNAME', 'MX', 'Mail server DNS', 'Provider', 'Disposable', 'Role-based', 'Catch-all', 'SMTP / Ports', 'Sending IP used', 'Reason', 'Confidence', 'Verified at'].map((heading) => <th key={heading} className="p-2">{heading}</th>)}</tr></thead>
             <tbody>{results.map((result) => (
               <tr key={result._id} className="border-t align-top">
-                <td className="p-2">{result.originalEmail}</td><td className="p-2 font-semibold">{result.status}</td>
+                <td className="p-2">{result.originalEmail}</td>
+                <td className="p-2"><span className={`rounded px-2 py-1 font-semibold ${result.status === 'Valid' ? 'bg-green-100 text-green-800' : result.status === 'Invalid' ? 'bg-red-100 text-red-800' : result.status === 'Risky' ? 'bg-amber-100 text-amber-900' : result.status === 'Catch-All' ? 'bg-purple-100 text-purple-800' : 'bg-gray-100 text-gray-800'}`}>{result.status}</span></td>
+                <td className="p-2">{result.verificationLevel || 'Not Established'}</td>
                 <td className="p-2">{result.mailboxExistence}</td><td className="p-2">{result.domainStatus}</td>
                 <td className="p-2">{result.dnsStatus}</td>
                 <td className="max-w-xs p-2">
