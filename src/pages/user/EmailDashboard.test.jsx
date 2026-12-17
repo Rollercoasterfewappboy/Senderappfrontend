@@ -44,21 +44,26 @@ const sendingJobs = [
   { _id: 'email-job-1', channel: 'email', status: 'Completed', createdAt: '2026-01-01T00:00:00.000Z' },
   { _id: 'sms-job', channel: 'sms', status: 'Completed', createdAt: '2026-01-03T00:00:00.000Z' },
 ];
+let liveFailedRecipients = [];
+let failedRecipientsByJob;
 
 const originalCreateObjectURL = window.URL.createObjectURL;
 const originalRevokeObjectURL = window.URL.revokeObjectURL;
 
 beforeEach(() => {
+  liveFailedRecipients = [];
+  failedRecipientsByJob = {
+    'email-job-2': ['two-failed@example.com'],
+    'email-job-1': ['one-failed@example.com'],
+  };
   axios.get.mockImplementation(async (url) => {
     if (url === '/composition/sending-jobs') return { data: { jobs: sendingJobs } };
-    if (url === '/composition/sending-jobs/email-job-2/failed-recipients') {
-      return { data: { recipients: ['two-failed@example.com'] } };
-    }
-    if (url === '/composition/sending-jobs/email-job-1/failed-recipients') {
-      return { data: { recipients: ['one-failed@example.com'] } };
-    }
-    if (url === '/composition/sending-jobs/live-job/failed-recipients') {
-      return { data: { recipients: [] } };
+    if (url.includes('/failed-recipients') && !url.endsWith('.txt')) {
+      const jobId = url.match(/sending-jobs\/([^/]+)\/failed-recipients/)[1];
+      const recipients = jobId === 'live-job'
+        ? liveFailedRecipients
+        : (failedRecipientsByJob[jobId] || []);
+      return { data: { recipients, count: recipients.length, page: 1, totalPages: 1 } };
     }
     if (url === '/composition/sending-jobs/live-job') {
       return {
@@ -71,7 +76,14 @@ beforeEach(() => {
         },
       };
     }
-    if (url.endsWith('/failed-recipients.txt')) return { data: 'two-failed@example.com\n' };
+    if (url.endsWith('/failed-recipients.txt')) {
+      const jobId = url.match(/sending-jobs\/([^/]+)\/failed-recipients\.txt/)[1];
+      const recipients = failedRecipientsByJob[jobId] || [];
+      return {
+        data: recipients.map(address => `${address}\n`).join(''),
+        headers: { 'x-failed-recipient-count': String(recipients.length) },
+      };
+    }
     if (url === '/api/auth/profile') return { data: { user: { id: 'user-1' } } };
     if (url === '/email/settings') return { data: { settings: { smtp: [] } } };
     if (url === '/email/logs' || url === '/email/smtp-logs') {
@@ -79,7 +91,11 @@ beforeEach(() => {
     }
     throw new Error(`Unexpected GET ${url}`);
   });
-  axios.post.mockResolvedValue({ data: { success: true, recipients: [] } });
+  axios.post.mockImplementation(async (url) => {
+    const jobId = url.match(/sending-jobs\/([^/]+)\/failed-recipients\/clear/)?.[1];
+    if (jobId) failedRecipientsByJob[jobId] = [];
+    return { data: { success: true, recipients: [] } };
+  });
   axios.delete.mockResolvedValue({ data: {} });
   Object.defineProperty(window.URL, 'createObjectURL', {
     configurable: true,
@@ -121,7 +137,9 @@ describe('EmailDashboard failed recipient export', () => {
     axios.get.mockImplementation(async (url) => {
       if (url === '/composition/sending-jobs') return { data: { jobs: [activeJob] } };
       if (url === '/composition/sending-jobs/normalized-job') return { data: { job: activeJob } };
-      if (url === '/composition/sending-jobs/normalized-job/failed-recipients') return { data: { recipients: [] } };
+      if (url.startsWith('/composition/sending-jobs/normalized-job/failed-recipients?')) {
+        return { data: { recipients: [], count: 0, page: 1, totalPages: 1 } };
+      }
       if (url.startsWith('/composition/sending-jobs/normalized-job/recipients?')) {
         const page = Number(new URLSearchParams(url.split('?')[1]).get('page'));
         const index = (page - 1) * 100;
@@ -165,9 +183,10 @@ describe('EmailDashboard failed recipient export', () => {
     vi.stubGlobal('React', React);
     render(createElement(EmailDashboard));
 
-    await waitFor(() => expect(screen.getByText('two-failed@example.com')).toBeTruthy());
-    const jobSelector = screen.getByRole('combobox', { name: 'Failed recipients sending job' });
-    expect(jobSelector.options).toHaveLength(2);
+    await waitFor(() => expect(screen.getAllByText('two-failed@example.com').length).toBeGreaterThan(0));
+    const failedAddresses = screen.getByRole('combobox', { name: 'Failed email addresses' });
+    expect(failedAddresses.options).toHaveLength(1);
+    expect(failedAddresses.options[0].text).toBe('two-failed@example.com');
     expect(screen.queryByText('sms-job')).toBeNull();
 
     fireEvent.click(screen.getByRole('button', { name: 'Download Failed TXT' }));
@@ -181,18 +200,16 @@ describe('EmailDashboard failed recipient export', () => {
     expect(window.confirm).toHaveBeenCalled();
     expect(axios.post).not.toHaveBeenCalled();
 
-    fireEvent.change(jobSelector, { target: { value: 'email-job-1' } });
-    await waitFor(() => expect(screen.getByText('one-failed@example.com')).toBeTruthy());
-    expect(screen.queryByText('two-failed@example.com')).toBeNull();
-
+    fireEvent.change(failedAddresses, { target: { value: 'two-failed@example.com' } });
     window.confirm.mockReturnValue(true);
     fireEvent.click(screen.getByRole('button', { name: 'Clear Failed List' }));
     await waitFor(() => expect(axios.post).toHaveBeenCalledWith(
-      '/composition/sending-jobs/email-job-1/failed-recipients/clear',
+      '/composition/sending-jobs/email-job-2/failed-recipients/clear',
     ));
+    await waitFor(() => expect(screen.queryByRole('button', { name: 'Download Failed TXT' })).toBeNull());
   });
 
-  it('adds final failures from live sending progress without a page refresh', async () => {
+  it('loads live failures from the selected campaign after progress without a page refresh', async () => {
     vi.stubGlobal('React', React);
     render(createElement(EmailDashboard));
     await waitFor(() => expect(socketMocks.handlers['email-send-start']).toBeTruthy());
@@ -200,19 +217,48 @@ describe('EmailDashboard failed recipient export', () => {
     await act(async () => {
       socketMocks.handlers['email-send-start']({
         jobId: 'live-job',
+        startedAt: '2030-01-01T00:00:00.000Z',
         total: 1,
         recipients: [{ recipient: 'live-failed@example.com', status: 'Processing' }],
       });
     });
-    await waitFor(() => expect(screen.getByRole('combobox', { name: 'Failed recipients sending job' }).value).toBe('live-job'));
-    await waitFor(() => expect(screen.getByText(/0 final failed recipients\./)).toBeTruthy());
+    await waitFor(() => expect(screen.getByRole('combobox', { name: 'Failed email addresses' }).value).toBe(''));
+    await waitFor(() => expect(screen.getByText('Failed recipients are available when this sending process finishes.')).toBeTruthy());
+
+    await act(async () => {
+      liveFailedRecipients = ['live-failed@example.com'];
+      socketMocks.handlers['email-send-complete']({
+        jobId: 'live-job',
+        status: 'Completed',
+      });
+    });
+    await waitFor(() => expect(screen.getAllByText('live-failed@example.com').length).toBeGreaterThan(0));
+  });
+
+  it('clears the active display at campaign start and ignores delayed events from an older campaign', async () => {
+    vi.stubGlobal('React', React);
+    render(createElement(EmailDashboard));
+    await waitFor(() => expect(screen.getAllByText('two-failed@example.com').length).toBeGreaterThan(0));
+
+    await act(async () => {
+      socketMocks.handlers['email-send-start']({
+        jobId: 'live-job',
+        startedAt: '2030-01-01T00:00:00.000Z',
+        total: 1,
+        recipients: [{ recipient: 'new@example.com', status: 'Processing' }],
+      });
+    });
+    await waitFor(() => expect(screen.getByRole('combobox', { name: 'Failed email addresses' }).value).toBe(''));
+    await waitFor(() => expect(screen.getByText('Failed recipients are available when this sending process finishes.')).toBeTruthy());
 
     await act(async () => {
       socketMocks.handlers['email-send-progress']({
-        jobId: 'live-job',
-        last: { email: 'live-failed@example.com', status: 'Failed' },
+        jobId: 'email-job-2',
+        last: { email: 'stale-failure@example.com', status: 'Failed' },
       });
     });
-    await waitFor(() => expect(screen.getByText('live-failed@example.com')).toBeTruthy());
+    expect(screen.queryByText('two-failed@example.com')).toBeNull();
+    expect(screen.queryByText('stale-failure@example.com')).toBeNull();
+    expect(screen.getByText('Failed recipients are available when this sending process finishes.')).toBeTruthy();
   });
 });

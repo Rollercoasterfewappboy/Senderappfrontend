@@ -77,20 +77,6 @@ async function uploadPersistentFile(job, file, fileIndex, nextBatchIndex, reques
   });
 }
 
-function saveBlob(blob, filename) {
-  const url = URL.createObjectURL(blob);
-  const anchor = document.createElement('a');
-  anchor.href = url;
-  anchor.download = filename;
-  document.body.appendChild(anchor);
-  anchor.click();
-  anchor.remove();
-  const revokeObjectUrl = URL.revokeObjectURL;
-  if (typeof revokeObjectUrl === 'function') {
-    window.setTimeout(() => revokeObjectUrl.call(URL, url), 1000);
-  }
-}
-
 export default function EmailVerifierDashboard() {
   const fileInputRef = useRef(null);
   const recoveringJobRef = useRef(false);
@@ -521,40 +507,145 @@ export default function EmailVerifierDashboard() {
   };
 
   const exportResults = async (format) => {
-    if (!job?._id || exportInProgressRef.current) return;
+    if (!job?._id || job.status !== 'Completed' || exportInProgressRef.current) return;
     exportInProgressRef.current = true;
     setExportingFormat(format);
     setError('');
-    setNotice(`Preparing ${format.toUpperCase()} export…`);
+    setNotice('');
+    let electronSession = null;
+    let browserParentDirectory = null;
+    let browserExportDirectory = null;
+    let browserExportFolderName = '';
+    let browserExportSucceeded = false;
     try {
-      const response = await withNetworkRetry(
-        (timeout) => axios.get(`/email-verifier/jobs/${job._id}/export?format=${format}`, {
-          responseType: 'blob',
-          timeout: Math.max(timeout, 120000),
-        }),
-        {
-          maxRetries: requestRetryAttempts,
-          baseDelayMs: requestRetryDelayMs,
-          timeoutMs: 120000,
-          onStatus: setNetworkStatus,
-        },
-      );
-      saveBlob(response.data, `email-verification-results.${format}`);
-      setNetworkStatus('');
-      setNotice(`${format.toUpperCase()} download started.`);
-    } catch (requestError) {
-      let exportError = requestError.response?.data?.error;
-      if (!exportError && requestError.response?.data instanceof Blob) {
+      let destinationLabel = '';
+      if (window.electronAPI?.chooseVerifierExportDirectory) {
+        const selected = await window.electronAPI.chooseVerifierExportDirectory(format);
+        if (selected.cancelled) return;
+        electronSession = selected.exportId;
+        destinationLabel = selected.directoryName;
+      } else if (window.showDirectoryPicker) {
+        browserParentDirectory = await window.showDirectoryPicker({ mode: 'readwrite' });
+        const randomSuffix = window.crypto?.randomUUID?.() || Math.random().toString(36).slice(2, 10);
+        browserExportFolderName = `Verifier Export ${new Date().toISOString().replace(/[:.]/g, '-')}-${randomSuffix}`;
+        browserExportDirectory = await browserParentDirectory.getDirectoryHandle(browserExportFolderName, { create: true });
+        destinationLabel = browserExportFolderName;
+      } else {
+        throw new Error('Folder export is not supported by this browser. Use InboxGuaranteed Desktop or a Chromium-based browser.');
+      }
+
+      const classifications = [
+        { name: 'Valid' },
+        { name: 'Invalid' },
+        { name: 'Risky' },
+      ];
+      let exportedAddresses = 0;
+      for (let index = 0; index < classifications.length; index += 1) {
+        const { name } = classifications[index];
+        const filename = `${name}.${format}`;
+        setNotice(`Exporting ${index + 1} of 3: ${filename}…`);
+        const baseUrl = (axios.defaults?.baseURL || window.location.origin).replace(/\/+$/, '');
+        const url = `${baseUrl}/email-verifier/jobs/${job._id}/export?format=${format}&classification=${name}`;
+        const authorization = axios.defaults?.headers?.common?.Authorization
+          || (localStorage.getItem('token') ? `Bearer ${localStorage.getItem('token')}` : '');
+
+        if (electronSession) {
+          try {
+            const result = await window.electronAPI.streamVerifierExportFile({
+              exportId: electronSession,
+              filename,
+              url,
+              authorization,
+              expectedCount: null,
+            });
+            await window.electronAPI.finishVerifierExportFile({
+              exportId: electronSession,
+              filename,
+              success: true,
+            });
+            exportedAddresses += result.count;
+          } catch (fileError) {
+            throw new Error(`${filename}: ${fileError.message || 'export failed'}`);
+          }
+          continue;
+        }
+
+        let writable;
         try {
-          const responseText = await requestError.response.data.text();
-          exportError = JSON.parse(responseText).error;
-        } catch {
-          exportError = '';
+          const fileHandle = await browserExportDirectory.getFileHandle(filename, { create: true });
+          writable = await fileHandle.createWritable();
+          const response = await fetch(url, {
+            headers: authorization ? { Authorization: authorization } : {},
+            credentials: 'include',
+          });
+          if (!response.ok || !response.body) {
+            let responseText = await response.text().catch(() => '');
+            try {
+              responseText = JSON.parse(responseText).error || responseText;
+            } catch {
+              responseText = responseText || `Server returned HTTP ${response.status}.`;
+            }
+            throw new Error(responseText);
+          }
+          const expectedCount = Number(response.headers.get('x-export-count'));
+          if (!Number.isSafeInteger(expectedCount) || expectedCount < 0) {
+            throw new Error(`Invalid saved result count for ${name}: server reported ${response.headers.get('x-export-count') || 'invalid'}.`);
+          }
+          const reader = response.body.getReader();
+          let exportedCount = 0;
+          while (true) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            for (const byte of value) {
+              if (byte === 10) exportedCount += 1;
+            }
+            await writable.write(value);
+          }
+          if (exportedCount !== expectedCount) {
+            throw new Error(`Export count mismatch for ${name}: expected ${expectedCount}, received ${exportedCount}.`);
+          }
+          await writable.close();
+          exportedAddresses += exportedCount;
+        } catch (fileError) {
+          let cleanupWarning = '';
+          if (writable) {
+            try {
+              await writable.abort();
+            } catch (abortError) {
+              cleanupWarning = ` (could not discard partial file: ${abortError.message || 'unknown error'})`;
+            }
+          }
+          throw new Error(`${filename}: ${fileError.message || 'export failed'}${cleanupWarning}`);
         }
       }
-      setNotice('');
-      setError(exportError || requestError.message || 'Unable to export verification results.');
+
+      if (electronSession) {
+        await window.electronAPI.closeVerifierExport({ exportId: electronSession, success: true });
+        electronSession = null;
+      }
+      setNetworkStatus('');
+      setNotice(`${format.toUpperCase()} export completed: all 3 files saved (${exportedAddresses} addresses) to ${destinationLabel}.`);
+      browserExportSucceeded = true;
+    } catch (requestError) {
+      setNetworkStatus('');
+      if (requestError.name !== 'AbortError') {
+        setError(requestError.response?.data?.error || requestError.message || 'Unable to export verification results.');
+      }
     } finally {
+      if (electronSession) {
+        try {
+          await window.electronAPI.closeVerifierExport({ exportId: electronSession, success: false });
+        } catch (cleanupError) {
+          setError((current) => `${current || 'Export failed.'} Incomplete export cleanup failed: ${cleanupError.message || 'unknown error'}`);
+        }
+      }
+      if (browserParentDirectory && browserExportFolderName && !browserExportSucceeded) {
+        try {
+          await browserParentDirectory.removeEntry(browserExportFolderName, { recursive: true });
+        } catch (cleanupError) {
+          setError((current) => `${current || 'Export failed.'} Incomplete export folder cleanup failed: ${cleanupError.message || 'unknown error'}`);
+        }
+      }
       exportInProgressRef.current = false;
       setExportingFormat('');
     }
@@ -682,8 +773,8 @@ export default function EmailVerifierDashboard() {
             {job?.status === 'Processing' && <button onClick={() => runAction('pause')} className="rounded border px-3 py-2 text-sm">Pause</button>}
             {['Paused', 'Failed'].includes(job?.status) && <button onClick={() => runAction('resume')} className="rounded border px-3 py-2 text-sm">Resume</button>}
             <button disabled={!active || busy} onClick={() => runAction('cancel')} className="rounded border border-red-300 px-3 py-2 text-sm text-red-700 disabled:opacity-40">Cancel</button>
-            <button disabled={!job?._id || Boolean(exportingFormat)} onClick={() => exportResults('csv')} className="rounded border px-3 py-2 text-sm disabled:opacity-40">{exportingFormat === 'csv' ? 'Preparing CSV…' : 'Export CSV'}</button>
-            <button disabled={!job?._id || Boolean(exportingFormat)} onClick={() => exportResults('txt')} className="rounded border px-3 py-2 text-sm disabled:opacity-40">{exportingFormat === 'txt' ? 'Preparing TXT…' : 'Export TXT'}</button>
+            <button disabled={!job?._id || job?.status !== 'Completed' || Boolean(exportingFormat)} onClick={() => exportResults('csv')} className="rounded border px-3 py-2 text-sm disabled:opacity-40">{exportingFormat === 'csv' ? 'Exporting CSV…' : 'Export CSV'}</button>
+            <button disabled={!job?._id || job?.status !== 'Completed' || Boolean(exportingFormat)} onClick={() => exportResults('txt')} className="rounded border px-3 py-2 text-sm disabled:opacity-40">{exportingFormat === 'txt' ? 'Exporting TXT…' : 'Export TXT'}</button>
             <button disabled={!job?._id || active} onClick={deleteJob} className="rounded border px-3 py-2 text-sm disabled:opacity-40">Delete</button>
           </div>
         </div>

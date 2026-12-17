@@ -51,6 +51,10 @@ contextBridge.exposeInMainWorld('electronAPI', {
   streamSorterExportFile: (payload) => ipcRenderer.invoke('sorter-export-stream-file', payload),
   finishSorterExportFile: (payload) => ipcRenderer.invoke('sorter-export-finish-file', payload),
   closeSorterExport: (exportId) => ipcRenderer.invoke('sorter-export-close', exportId),
+  chooseVerifierExportDirectory: (format) => ipcRenderer.invoke('verifier-export-select-directory', format),
+  streamVerifierExportFile: (payload) => ipcRenderer.invoke('verifier-export-stream-file', payload),
+  finishVerifierExportFile: (payload) => ipcRenderer.invoke('verifier-export-finish-file', payload),
+  closeVerifierExport: (payload) => ipcRenderer.invoke('verifier-export-close', payload),
 
   /**
    * Listen for app events

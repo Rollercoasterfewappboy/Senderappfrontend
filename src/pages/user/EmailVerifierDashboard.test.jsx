@@ -189,9 +189,18 @@ describe('EmailVerifierDashboard', () => {
     expect(screen.getByText(/individual mailbox existence remains unconfirmed/i)).toBeTruthy();
   });
 
-  it('prevents duplicate exports and reports successful email-only downloads', async () => {
-    const savedJob = { _id: 'job-export', filename: 'contacts.csv', status: 'Completed', total: 1, processed: 1 };
-    let resolveExport;
+  it('saves all three classified files to the selected Electron folder and prevents duplicate exports', async () => {
+    const savedJob = {
+      _id: 'job-export',
+      filename: 'contacts.csv',
+      status: 'Completed',
+      total: 3,
+      processed: 3,
+      valid: 99,
+      invalid: 88,
+      risky: 77,
+    };
+    let resolveFirstFile;
     axios.get.mockImplementation((path) => {
       if (path === '/email-verifier/license') {
         return Promise.resolve({ data: { active: true, license: { licenseType: 'Lifetime' } } });
@@ -201,40 +210,98 @@ describe('EmailVerifierDashboard', () => {
       if (path.startsWith('/email-verifier/jobs/job-export/results')) {
         return Promise.resolve({ data: { results: [], pagination: { page: 1, totalPages: 0, total: 0 } } });
       }
-      if (path.includes('/export?format=csv')) {
-        return new Promise((resolve) => { resolveExport = resolve; });
-      }
       return Promise.resolve({ data: { job: savedJob } });
     });
-    const createObjectUrl = vi.fn(() => 'blob:export');
-    const revokeObjectUrl = vi.fn();
-    const originalCreateObjectUrl = URL.createObjectURL;
-    const originalRevokeObjectUrl = URL.revokeObjectURL;
-    Object.defineProperty(URL, 'createObjectURL', { configurable: true, value: createObjectUrl });
-    Object.defineProperty(URL, 'revokeObjectURL', { configurable: true, value: revokeObjectUrl });
-    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+    const electronAPI = {
+      chooseVerifierExportDirectory: vi.fn().mockResolvedValue({
+        cancelled: false,
+        exportId: 'verifier-export-id',
+        directoryName: 'Verifier Export 2026-01-01',
+      }),
+      streamVerifierExportFile: vi.fn()
+        .mockImplementationOnce(() => new Promise((resolve) => { resolveFirstFile = resolve; }))
+        .mockResolvedValue({ success: true, count: 1 }),
+      finishVerifierExportFile: vi.fn().mockResolvedValue({ success: true }),
+      closeVerifierExport: vi.fn().mockResolvedValue({ success: true }),
+    };
+    const originalElectronApi = Object.getOwnPropertyDescriptor(window, 'electronAPI');
+    Object.defineProperty(window, 'electronAPI', { configurable: true, value: electronAPI });
 
     try {
       render(<MemoryRouter><EmailVerifierDashboard /></MemoryRouter>);
       fireEvent.click(await screen.findByRole('button', { name: 'Export CSV' }));
 
-      expect(await screen.findByRole('button', { name: 'Preparing CSV…' })).toBeDisabled();
+      expect(await screen.findByRole('button', { name: 'Exporting CSV…' })).toBeDisabled();
       expect(screen.getByRole('button', { name: 'Export TXT' })).toBeDisabled();
-      expect(axios.get).toHaveBeenCalledWith(
-        '/email-verifier/jobs/job-export/export?format=csv',
-        expect.objectContaining({ responseType: 'blob', timeout: 120000 }),
-      );
+      await waitFor(() => expect(electronAPI.streamVerifierExportFile).toHaveBeenCalledTimes(1));
+      expect(electronAPI.streamVerifierExportFile).toHaveBeenCalledWith(expect.objectContaining({
+        exportId: 'verifier-export-id',
+        filename: 'Valid.csv',
+        expectedCount: null,
+        url: expect.stringContaining('classification=Valid'),
+      }));
+      expect(screen.queryByText(/export completed/i)).toBeNull();
 
-      resolveExport({ data: new Blob(['email\r\nverified@example.com\r\n'], { type: 'text/csv' }) });
-      expect(await screen.findByText('CSV download started.')).toBeTruthy();
-      expect(createObjectUrl).toHaveBeenCalledOnce();
-      expect(click).toHaveBeenCalledOnce();
+      resolveFirstFile({ success: true, count: 1 });
+      expect(await screen.findByText(/CSV export completed: all 3 files saved \(3 addresses\)/)).toBeTruthy();
+      expect(electronAPI.streamVerifierExportFile.mock.calls.map(([payload]) => payload.filename)).toEqual([
+        'Valid.csv',
+        'Invalid.csv',
+        'Risky.csv',
+      ]);
+      expect(electronAPI.finishVerifierExportFile).toHaveBeenCalledTimes(3);
+      expect(electronAPI.closeVerifierExport).toHaveBeenCalledWith({ exportId: 'verifier-export-id', success: true });
     } finally {
-      click.mockRestore();
-      if (originalCreateObjectUrl) Object.defineProperty(URL, 'createObjectURL', { configurable: true, value: originalCreateObjectUrl });
-      else delete URL.createObjectURL;
-      if (originalRevokeObjectUrl) Object.defineProperty(URL, 'revokeObjectURL', { configurable: true, value: originalRevokeObjectUrl });
-      else delete URL.revokeObjectURL;
+      if (originalElectronApi) Object.defineProperty(window, 'electronAPI', originalElectronApi);
+      else delete window.electronAPI;
+    }
+  });
+
+  it('reports a failed classification export and does not announce success', async () => {
+    const savedJob = {
+      _id: 'job-export-failure',
+      filename: 'contacts.csv',
+      status: 'Completed',
+      total: 3,
+      processed: 3,
+      valid: 1,
+      invalid: 1,
+      risky: 1,
+    };
+    axios.get.mockImplementation((path) => {
+      if (path === '/email-verifier/license') return Promise.resolve({ data: { active: true, license: { licenseType: 'Lifetime' } } });
+      if (path === '/composition/sending-ip') return Promise.resolve({ data: { status: 'Authorized' } });
+      if (path === '/email-verifier/jobs') return Promise.resolve({ data: { jobs: [savedJob] } });
+      if (path.startsWith('/email-verifier/jobs/job-export-failure/results')) {
+        return Promise.resolve({ data: { results: [], pagination: { page: 1, totalPages: 0, total: 0 } } });
+      }
+      return Promise.resolve({ data: { job: savedJob } });
+    });
+    const electronAPI = {
+      chooseVerifierExportDirectory: vi.fn().mockResolvedValue({
+        cancelled: false,
+        exportId: 'failed-export-id',
+        directoryName: 'Verifier Export',
+      }),
+      streamVerifierExportFile: vi.fn()
+        .mockResolvedValueOnce({ success: true, count: 1 })
+        .mockRejectedValueOnce(new Error('Verifier export failed with HTTP 503.')),
+      finishVerifierExportFile: vi.fn().mockResolvedValue({ success: true }),
+      closeVerifierExport: vi.fn().mockResolvedValue({ success: true }),
+    };
+    const originalElectronApi = Object.getOwnPropertyDescriptor(window, 'electronAPI');
+    Object.defineProperty(window, 'electronAPI', { configurable: true, value: electronAPI });
+
+    try {
+      render(<MemoryRouter><EmailVerifierDashboard /></MemoryRouter>);
+      fireEvent.click(await screen.findByRole('button', { name: 'Export CSV' }));
+
+      expect(await screen.findByRole('alert')).toHaveTextContent(/Invalid\.csv: Verifier export failed with HTTP 503/);
+      expect(screen.queryByText(/CSV export completed/i)).toBeNull();
+      expect(electronAPI.closeVerifierExport).toHaveBeenCalledWith({ exportId: 'failed-export-id', success: false });
+    } finally {
+      if (originalElectronApi) Object.defineProperty(window, 'electronAPI', originalElectronApi);
+      else delete window.electronAPI;
     }
   });
 

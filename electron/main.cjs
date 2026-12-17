@@ -65,6 +65,7 @@ let backendOwned = false;
 let backendError = null;
 let frontendOrigin = 'null';
 const sorterExportSessions = new Map();
+const verifierExportSessions = new Map();
 
 const hasSingleInstanceLock = app.requestSingleInstanceLock();
 if (!hasSingleInstanceLock) {
@@ -674,6 +675,154 @@ ipcMain.handle('sorter-export-close', (event, exportId) => {
     throw new Error('Untrusted window cannot close sorter exports.');
   }
   sorterExportSessions.delete(exportId);
+  return { success: true };
+});
+
+ipcMain.handle('verifier-export-select-directory', async (event, format) => {
+  if (!mainWindow || event.sender !== mainWindow.webContents) {
+    throw new Error('Untrusted window cannot select a verifier export directory.');
+  }
+  if (!['csv', 'txt'].includes(format)) throw new Error('Invalid verifier export format.');
+  const result = await dialog.showOpenDialog(mainWindow, {
+    properties: ['openDirectory', 'createDirectory'],
+    title: 'Choose a folder for verification exports',
+  });
+  if (result.canceled || !result.filePaths[0]) return { cancelled: true };
+
+  const parentDirectory = path.resolve(result.filePaths[0]);
+  const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
+  const directory = path.join(parentDirectory, `Verifier Export ${timestamp}-${randomUUID().slice(0, 8)}`);
+  await fs.promises.mkdir(directory);
+  const exportId = randomUUID();
+  const filenames = ['Valid', 'Invalid', 'Risky'].map((classification) => `${classification}.${format}`);
+  verifierExportSessions.set(exportId, { directory, format, filenames, completedFiles: new Set() });
+  return { cancelled: false, exportId, directoryName: path.basename(directory) };
+});
+
+ipcMain.handle('verifier-export-stream-file', async (event, payload) => {
+  if (!mainWindow || event.sender !== mainWindow.webContents) {
+    throw new Error('Untrusted window cannot export verifier results.');
+  }
+  const { exportId, filename, url, authorization, expectedCount } = payload || {};
+  const exportSession = verifierExportSessions.get(exportId);
+  if (!exportSession || !exportSession.filenames.includes(filename)) {
+    throw new Error('Invalid verifier export session or filename.');
+  }
+  if (typeof authorization !== 'string' || !/^Bearer\s+\S{8,}$/.test(authorization) || authorization.length > 8192) {
+    throw new Error('A valid user session is required to export verifier results.');
+  }
+  if (expectedCount !== null && expectedCount !== undefined
+    && (!Number.isSafeInteger(expectedCount) || expectedCount < 0)) {
+    throw new Error('Invalid expected verifier result count.');
+  }
+  let requestedUrl;
+  try {
+    requestedUrl = new URL(url);
+  } catch {
+    throw new Error('Invalid verifier export request URL.');
+  }
+  const configuredBackendUrl = backendURL && new URL(backendURL);
+  const classification = filename.split('.')[0];
+  if (!configuredBackendUrl || requestedUrl.origin !== configuredBackendUrl.origin
+    || !/^\/email-verifier\/jobs\/[a-f\d]{24}\/export$/i.test(requestedUrl.pathname)
+    || requestedUrl.searchParams.get('format') !== exportSession.format
+    || requestedUrl.searchParams.get('classification') !== classification) {
+    throw new Error('Invalid verifier export request.');
+  }
+
+  const client = requestedUrl.protocol === 'https:' ? https : http;
+  const temporaryPath = path.join(exportSession.directory, `${filename}.${exportId}.tmp`);
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let exportedCount = 0;
+    const output = fs.createWriteStream(temporaryPath, { flags: 'wx' });
+    const fail = (error) => {
+      if (settled) return;
+      settled = true;
+      output.destroy();
+      fs.promises.rm(temporaryPath, { force: true }).finally(() => reject(error));
+    };
+    const request = client.get(requestedUrl, { headers: { Authorization: authorization } }, (response) => {
+      if (response.statusCode !== 200) {
+        response.resume();
+        fail(new Error(`Verifier export failed with HTTP ${response.statusCode || 'unknown'}.`));
+        return;
+      }
+      const responseCount = Number(response.headers['x-export-count']);
+      if (!Number.isSafeInteger(responseCount) || responseCount < 0) {
+        response.resume();
+        fail(new Error(`Invalid X-Export-Count header: ${response.headers['x-export-count'] || 'missing'}.`));
+        return;
+      }
+      if (expectedCount !== null && expectedCount !== undefined && responseCount !== expectedCount) {
+        response.resume();
+        fail(new Error(`Verifier export count mismatch: expected ${expectedCount}, server reported ${responseCount}.`));
+        return;
+      }
+      response.on('data', (chunk) => {
+        for (const byte of chunk) {
+          if (byte === 10) exportedCount += 1;
+        }
+      });
+      response.once('aborted', () => fail(new Error('Verifier export response was interrupted.')));
+      response.once('error', fail);
+      output.once('finish', () => {
+        if (settled) return;
+        if (exportedCount !== responseCount) {
+          fail(new Error(`Verifier export count mismatch: expected ${responseCount}, received ${exportedCount}.`));
+          return;
+        }
+        settled = true;
+        resolve({ success: true, count: exportedCount });
+      });
+      response.pipe(output);
+    });
+    request.setTimeout(300000, () => request.destroy(new Error('Verifier export request timed out.')));
+    request.once('error', fail);
+    output.once('error', fail);
+  });
+});
+
+ipcMain.handle('verifier-export-finish-file', async (event, payload) => {
+  if (!mainWindow || event.sender !== mainWindow.webContents) {
+    throw new Error('Untrusted window cannot finalize verifier exports.');
+  }
+  const { exportId, filename, success } = payload || {};
+  const exportSession = verifierExportSessions.get(exportId);
+  if (!exportSession || !exportSession.filenames.includes(filename)) {
+    throw new Error('Invalid verifier export session or filename.');
+  }
+  const temporaryPath = path.join(exportSession.directory, `${filename}.${exportId}.tmp`);
+  if (success) {
+    const destination = path.join(exportSession.directory, filename);
+    await fs.promises.copyFile(temporaryPath, destination, fs.constants.COPYFILE_EXCL);
+    await fs.promises.rm(temporaryPath);
+    exportSession.completedFiles.add(filename);
+  } else {
+    await fs.promises.rm(temporaryPath, { force: true });
+  }
+  return { success: true };
+});
+
+ipcMain.handle('verifier-export-close', async (event, payload) => {
+  if (!mainWindow || event.sender !== mainWindow.webContents) {
+    throw new Error('Untrusted window cannot close verifier exports.');
+  }
+  const { exportId, success } = payload || {};
+  const exportSession = verifierExportSessions.get(exportId);
+  if (!exportSession) return { success: true };
+  if (success) {
+    const complete = exportSession.completedFiles.size === exportSession.filenames.length
+      && exportSession.filenames.every((filename) => exportSession.completedFiles.has(filename));
+    if (!complete) throw new Error('Verifier export is incomplete; all three classification files must be saved.');
+  } else {
+    try {
+      await fs.promises.rm(exportSession.directory, { recursive: true, force: true });
+    } finally {
+      verifierExportSessions.delete(exportId);
+    }
+  }
+  verifierExportSessions.delete(exportId);
   return { success: true };
 });
 
