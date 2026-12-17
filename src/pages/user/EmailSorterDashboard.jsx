@@ -1,5 +1,6 @@
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import axios from '../../utils/apiClient';
+import { refreshApplicationLicenseStatus, subscribeApplicationLicenseStatus } from '../../utils/licenseState';
 import { getProviderExportFilename, getSorterExportUrl } from '../../utils/sorterExport';
 import { createClientRequestId, withNetworkRetry } from '../../utils/networkRetry';
 import {
@@ -189,6 +190,11 @@ export default function EmailSorterDashboard() {
       .catch((requestError) => setError(requestError.response?.data?.error || requestError.message || 'Unable to load Email Sorter.'));
   }, [loadLicenseAndCatalog]);
 
+  useEffect(() => subscribeApplicationLicenseStatus((status) => {
+    if (status?.globalActive || status?.features?.sorter?.active) setLicenseActive(true);
+    else if (status) setLicenseActive(false);
+  }), []);
+
   useEffect(() => {
     if (!licenseActive) return;
     loadJobs().catch((requestError) => setError(requestError.response?.data?.error || requestError.message || 'Unable to load sorter jobs.'));
@@ -316,6 +322,7 @@ export default function EmailSorterDashboard() {
       setLicenseKey('');
       setNotice(response.data.message || 'Email Sorter Pro Max Activated Successfully');
       setView('dashboard');
+      await refreshApplicationLicenseStatus();
     } catch (requestError) {
       setLicenseError(requestError.response?.data?.error || 'Unable to validate license key.');
     } finally {

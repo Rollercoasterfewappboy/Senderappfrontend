@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import axios from '../../utils/apiClient';
+import { refreshApplicationLicenseStatus, setApplicationLicenseStatus } from '../../utils/licenseState';
 
 const FEATURE_LABELS = [
   ['sender', 'Email Sender and SMS Sender'],
@@ -16,8 +17,9 @@ export default function ProfileLicenses() {
   const [notice, setNotice] = useState('');
 
   const loadStatus = useCallback(async () => {
-    const response = await axios.get('/global-license/status');
-    setStatus(response.data);
+    const licenseStatus = await refreshApplicationLicenseStatus();
+    setStatus(licenseStatus);
+    return licenseStatus;
   }, []);
 
   useEffect(() => {
@@ -35,7 +37,12 @@ export default function ProfileLicenses() {
       const response = await axios.post('/global-license/redeem', { key: key.trim() });
       setKey('');
       setNotice(response.data.message || 'Global Application License activated.');
-      await loadStatus();
+      if (response.data.globalActive !== undefined) {
+        setApplicationLicenseStatus(response.data);
+        setStatus(response.data);
+      } else {
+        await loadStatus();
+      }
     } catch (requestError) {
       setError(requestError.response?.data?.error || requestError.message || 'Unable to activate Global Application License.');
     } finally {

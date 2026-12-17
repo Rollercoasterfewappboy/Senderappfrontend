@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import axios from '../../utils/apiClient';
+import { refreshApplicationLicenseStatus, subscribeApplicationLicenseStatus } from '../../utils/licenseState';
 
 // eslint-disable-next-line react/prop-types
 export default function SenderLicenseGate({ children }) {
@@ -28,6 +29,20 @@ export default function SenderLicenseGate({ children }) {
     loadLicense();
   }, [loadLicense]);
 
+  useEffect(() => subscribeApplicationLicenseStatus((status) => {
+    if (status?.globalActive || status?.features?.sender?.active) {
+      setActive(true);
+      setLicense(status.globalActive
+        ? { licenseType: 'Global Application', status: 'Redeemed', product: 'GLOBAL_APPLICATION_LICENSE' }
+        : status.features.sender.license || { licenseType: 'Lifetime', status: 'Redeemed' });
+      setLoading(false);
+      setError('');
+    } else if (status) {
+      setActive(false);
+      setLoading(false);
+    }
+  }), []);
+
   const activate = async (event) => {
     event.preventDefault();
     setBusy(true);
@@ -37,6 +52,7 @@ export default function SenderLicenseGate({ children }) {
       setLicense(response.data.license || null);
       setActive(true);
       setKey('');
+      await refreshApplicationLicenseStatus();
     } catch (requestError) {
       setError(requestError.response?.data?.error || requestError.message || 'Unable to activate Sender License.');
     } finally {

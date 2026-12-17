@@ -1,6 +1,5 @@
 import { useState, useEffect } from 'react'
 import { Link, useLocation } from 'react-router-dom'
-import axios from '../../utils/apiClient'
 import { 
   FiMessageSquare, 
   FiPhone,
@@ -18,6 +17,7 @@ import {
   FiUser
 } from 'react-icons/fi'
 import { isElectron, minimizeWindow, maximizeWindow, closeWindow } from '../../utils/electron'
+import { refreshApplicationLicenseStatus, subscribeApplicationLicenseStatus } from '../../utils/licenseState'
 
 export default function DashboardLayout({ children, user, onLogout }) {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false)
@@ -25,13 +25,10 @@ export default function DashboardLayout({ children, user, onLogout }) {
   const location = useLocation()
 
   useEffect(() => {
-    let active = true
-    axios.get('/global-license/status')
-      .then((response) => {
-        if (active) setLicenseStatus(response.data)
-      })
+    const unsubscribe = subscribeApplicationLicenseStatus(setLicenseStatus)
+    refreshApplicationLicenseStatus()
       .catch((error) => console.error('[Dashboard] Failed to load license status:', error))
-    return () => { active = false }
+    return unsubscribe
   }, [user?._id, location.pathname])
 
   // Build navigation items dynamically; notepad only if enabled for this user

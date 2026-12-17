@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import axios from '../../utils/apiClient';
+import { refreshApplicationLicenseStatus, subscribeApplicationLicenseStatus } from '../../utils/licenseState';
 import { createClientRequestId, withNetworkRetry } from '../../utils/networkRetry';
 import {
   clearPersistentImportFiles,
@@ -173,6 +174,11 @@ export default function EmailVerifierDashboard() {
     return () => { active = false; };
   }, [requestWithRecovery]);
 
+  useEffect(() => subscribeApplicationLicenseStatus((status) => {
+    if (status?.globalActive || status?.features?.verifier?.active) setLicenseActive(true);
+    else if (status) setLicenseActive(false);
+  }), []);
+
   useEffect(() => {
     if (!licenseActive) return;
     loadJobs().catch((requestError) => setError(requestError.response?.data?.error || requestError.message || 'Unable to load verification history.'));
@@ -293,6 +299,7 @@ export default function EmailVerifierDashboard() {
       setLicenseActive(true);
       setLicenseKey('');
       setNotice(response.data.message || 'Advanced Email Verifier lifetime license activated.');
+      await refreshApplicationLicenseStatus();
     } catch (requestError) {
       setLicenseError(requestError.response?.data?.error || 'Unable to validate verifier license.');
     } finally {

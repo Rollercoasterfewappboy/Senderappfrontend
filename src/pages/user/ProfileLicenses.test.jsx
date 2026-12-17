@@ -32,7 +32,19 @@ describe('ProfileLicenses', () => {
   });
 
   it('submits the Global License key and reports successful activation', async () => {
-    axios.post.mockResolvedValue({ data: { message: 'Global Application License activated.' } });
+    axios.post.mockResolvedValue({
+      data: {
+        message: 'Global Application License activated.',
+        globalActive: true,
+        globalLicense: { status: 'Redeemed' },
+        features: {
+          sender: { active: true, source: 'global' },
+          sorter: { active: true, source: 'global' },
+          verifier: { active: true, source: 'global' },
+        },
+        allFeatureAccessActive: true,
+      },
+    });
     render(<ProfileLicenses />);
 
     fireEvent.change(await screen.findByLabelText('Global License Activation Key'), {
@@ -44,6 +56,7 @@ describe('ProfileLicenses', () => {
       expect(axios.post).toHaveBeenCalledWith('/global-license/redeem', { key: 'IGLOBAL-ASSIGNED-KEY' });
     });
     expect(await screen.findByRole('status')).toHaveTextContent('Global Application License activated.');
+    expect(screen.queryByLabelText('Global License Activation Key')).toBeNull();
   });
 
   it('shows the backend assignment-mismatch response', async () => {
