@@ -11,15 +11,20 @@ export default function SorterLicenseManagement() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
+  const [search, setSearch] = useState('');
+  const [page, setPage] = useState(1);
+  const [pagination, setPagination] = useState({ page: 1, limit: 100, total: 0, totalPages: 1 });
 
   const load = useCallback(async () => {
+    const params = { q: search.trim(), page, limit: 100 };
     const [licenseResponse, userResponse] = await Promise.all([
-      axios.get('/api/global-admin/sorter-licenses'),
+      axios.get('/api/global-admin/sorter-licenses', { params }),
       axios.get('/api/global-admin/users'),
     ]);
     setLicenses(licenseResponse.data.licenses || []);
+    setPagination(licenseResponse.data.pagination || { page: 1, limit: 100, total: (licenseResponse.data.licenses || []).length, totalPages: 1 });
     setUsers((userResponse.data.users || []).filter((user) => user.isActive));
-  }, []);
+  }, [page, search]);
 
   useEffect(() => {
     load().catch((requestError) => setError(requestError.response?.data?.message || requestError.message || 'Unable to load sorter licenses.'));
@@ -54,6 +59,11 @@ export default function SorterLicenseManagement() {
       if (action === 'delete') {
         if (!window.confirm('Soft-delete and revoke this product license?')) return;
         await axios.delete(`/api/global-admin/sorter-licenses/${license._id}`);
+      } else if (action === 'regenerate') {
+        if (!window.confirm('Regenerate this product license key? The previous key will stop working.')) return;
+        const response = await axios.put(`/api/global-admin/sorter-licenses/${license._id}/regenerate`);
+        setGeneratedKey(response.data.key);
+        setNotice('Product License regenerated. Copy the replacement key now.');
       } else if (action === 'assign') {
         const selectedUser = assignmentDrafts[license._id] || license.assignedTo?._id;
         if (!selectedUser) {
@@ -65,7 +75,7 @@ export default function SorterLicenseManagement() {
         await axios.put(`/api/global-admin/sorter-licenses/${license._id}/${action}`);
       }
       await load();
-      setNotice(action === 'assign' ? 'License assigned successfully.' : `License ${action} completed.`);
+      if (action !== 'regenerate') setNotice(action === 'assign' ? 'License assigned successfully.' : `License ${action} completed.`);
     } catch (requestError) {
       setError(requestError.response?.data?.message || requestError.message || `Unable to ${action} key.`);
     }
@@ -86,6 +96,18 @@ export default function SorterLicenseManagement() {
         <h2 className="text-xl font-bold">Product License Management</h2>
         <p className="text-sm text-gray-600">Generate and manage one-time, user-assigned lifetime keys. The full key is shown only once.</p>
       </header>
+      <div className="relative">
+        <svg className="pointer-events-none absolute left-5 top-1/2 h-6 w-6 -translate-y-1/2 text-slate-400" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
+          <circle cx="11" cy="11" r="7" /><path d="m20 20-4-4" />
+        </svg>
+        <input
+          aria-label="Product license search"
+          value={search}
+          onChange={(event) => { setSearch(event.target.value); setPage(1); }}
+          placeholder="Search licenses, users, products or status..."
+          className="w-full rounded-3xl border border-slate-300 bg-slate-50 py-4 pl-14 pr-5 text-lg shadow-sm outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-100"
+        />
+      </div>
       <form onSubmit={generate} className="flex flex-wrap items-end gap-3 rounded-lg border bg-white p-4">
         <label className="flex flex-col gap-1 text-sm">Product
           <select value={product} onChange={(event) => setProduct(event.target.value)} className="rounded border px-3 py-2">
@@ -139,8 +161,10 @@ export default function SorterLicenseManagement() {
               <td className="p-3">{license.redeemedBy?.email || '—'}</td>
               <td className="p-3"><div className="flex flex-wrap gap-2">
                 {['Generated', 'Disabled'].includes(license.status) && license.redemptionStatus === 'Unredeemed' && <button onClick={() => runAction(license, 'activate')} className="text-blue-700">Activate</button>}
-                {!['Deleted', 'Revoked', 'Expired'].includes(license.status) && <button onClick={() => runAction(license, 'disable')} className="text-amber-700">Disable</button>}
+                {license.status !== 'Disabled' && !['Deleted', 'Revoked', 'Expired'].includes(license.status) && <button onClick={() => runAction(license, 'disable')} className="text-amber-700">Disable</button>}
+                {license.status === 'Disabled' && <button onClick={() => runAction(license, 'reactivate')} className="text-green-700">Enable</button>}
                 {!['Deleted', 'Revoked', 'Expired'].includes(license.status) && <button onClick={() => runAction(license, 'revoke')} className="text-orange-700">Revoke</button>}
+                {!['Deleted', 'Revoked', 'Expired'].includes(license.status) && <button onClick={() => runAction(license, 'regenerate')} className="text-blue-700">Regenerate</button>}
                 {license.status !== 'Deleted' && <button onClick={() => runAction(license, 'delete')} className="text-red-700">Delete</button>}
               </div></td>
             </tr>
@@ -148,6 +172,13 @@ export default function SorterLicenseManagement() {
         </table>
         {!licenses.length && <p className="p-8 text-center text-gray-500">No product license keys generated.</p>}
       </div>
+      {pagination.totalPages > 1 && (
+        <div className="flex items-center justify-end gap-3 text-sm">
+          <button type="button" disabled={page <= 1} onClick={() => setPage((current) => Math.max(1, current - 1))} className="rounded border px-3 py-1 disabled:opacity-50">Previous</button>
+          <span>Page {pagination.page} of {pagination.totalPages}</span>
+          <button type="button" disabled={page >= pagination.totalPages} onClick={() => setPage((current) => current + 1)} className="rounded border px-3 py-1 disabled:opacity-50">Next</button>
+        </div>
+      )}
     </section>
   );
 }

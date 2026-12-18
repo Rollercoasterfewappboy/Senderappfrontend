@@ -3,6 +3,7 @@ import {
   FiEye, FiEyeOff, FiMail, FiLock, FiSearch
 } from 'react-icons/fi'
 import axios from '../../utils/apiClient'
+import { CENTRAL_AUTH_URL, isElectronRuntime } from '../../utils/backendConfig'
 import toast from 'react-hot-toast'
 
 export default function Login({ onLogin }) {
@@ -32,18 +33,59 @@ export default function Login({ onLogin }) {
     }
 
     try {
-      const response = await axios.post('/api/auth/login', { email, password })
+      let response;
+      if (isElectronRuntime()) {
+        const installationId = await window.electronAPI.getCentralSessionInstallationId();
+        const body = JSON.stringify({ email, password, clientType: 'electron_desktop', installationId });
+        let data;
+        if (window.location.protocol === 'file:' && window.electronAPI?.centralAuthRequest) {
+          const centralResponse = await window.electronAPI.centralAuthRequest({
+            path: '/api/auth/session/login',
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body,
+          });
+          data = JSON.parse(centralResponse.body || '{}');
+          if (!centralResponse.ok) throw new Error(data.message || 'Unable to authenticate Electron session.');
+        } else {
+          const centralResponse = await fetch(`${CENTRAL_AUTH_URL}/api/auth/session/login`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body,
+          });
+          data = await centralResponse.json().catch(() => ({}));
+          if (!centralResponse.ok) throw new Error(data.message || 'Unable to authenticate Electron session.');
+        }
+        await window.electronAPI.storeCentralSession({
+          token: data.token,
+          sessionId: data.sessionId,
+          expiresAt: data.expiresAt,
+          user: data.user,
+        });
+        response = { data };
+      } else {
+        response = await axios.post('/api/auth/login', {
+          email,
+          password,
+          clientType: 'hosted_web',
+          sessionId: localStorage.getItem('sessionId') || undefined,
+        });
+      }
       const { user, token } = response.data
+      if (isElectronRuntime() && user) user.isEmailConfirmed = true;
 
-      if (!user.isEmailConfirmed) {
+      if (!user?.isEmailConfirmed) {
         toast.error('Please confirm your email address before logging in')
         return
       }
 
+      if (!isElectronRuntime() && response.data.sessionId) {
+        localStorage.setItem('sessionId', response.data.sessionId);
+      }
       onLogin(user, token)
       toast.success('Login successful!')
     } catch (error) {
-      toast.error(error.response?.data?.message || 'Login failed')
+      toast.error(error.response?.data?.message || error.message || 'Login failed')
     } finally {
       setLoading(false)
     }

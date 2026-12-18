@@ -10,15 +10,20 @@ export default function GlobalLicenseManagement() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
+  const [search, setSearch] = useState('');
+  const [page, setPage] = useState(1);
+  const [pagination, setPagination] = useState({ page: 1, limit: 100, total: 0, totalPages: 1 });
 
   const load = useCallback(async () => {
+    const params = { q: search.trim(), page, limit: 100 };
     const [licenseResponse, userResponse] = await Promise.all([
-      axios.get('/api/global-admin/global-licenses'),
+      axios.get('/api/global-admin/global-licenses', { params }),
       axios.get('/api/global-admin/users'),
     ]);
     setLicenses(licenseResponse.data.licenses || []);
+    setPagination(licenseResponse.data.pagination || { page: 1, limit: 100, total: (licenseResponse.data.licenses || []).length, totalPages: 1 });
     setUsers((userResponse.data.users || []).filter((user) => user.isActive));
-  }, []);
+  }, [page, search]);
 
   useEffect(() => {
     load().catch((requestError) => {
@@ -97,6 +102,18 @@ export default function GlobalLicenseManagement() {
         <h2 className="text-xl font-bold">Global Application License Management</h2>
         <p className="text-sm text-gray-600">A Global License unlocks all licensed features for its assigned user. Keys are user-bound and the full key is shown only when generated or regenerated.</p>
       </header>
+      <div className="relative">
+        <svg className="pointer-events-none absolute left-5 top-1/2 h-6 w-6 -translate-y-1/2 text-slate-400" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
+          <circle cx="11" cy="11" r="7" /><path d="m20 20-4-4" />
+        </svg>
+        <input
+          aria-label="Global license search"
+          value={search}
+          onChange={(event) => { setSearch(event.target.value); setPage(1); }}
+          placeholder="Search licenses, users, products or status..."
+          className="w-full rounded-3xl border border-slate-300 bg-slate-50 py-4 pl-14 pr-5 text-lg shadow-sm outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-100"
+        />
+      </div>
 
       <form onSubmit={generate} className="flex flex-wrap items-end gap-3 rounded-lg border bg-white p-4">
         <label className="flex flex-col gap-1 text-sm">Assign to registered user
@@ -161,7 +178,7 @@ export default function GlobalLicenseManagement() {
                     <div className="flex min-w-36 flex-wrap gap-2">
                       {isUnused && ['Generated', 'Disabled'].includes(license.status) && <button type="button" onClick={() => runAction(license, 'activate')} className="text-blue-700">Activate</button>}
                       {!['Deleted', 'Revoked', 'Disabled'].includes(license.status) && <button type="button" onClick={() => runAction(license, 'disable')} className="text-amber-700">Disable</button>}
-                      {license.status === 'Disabled' && <button type="button" onClick={() => runAction(license, 'reactivate')} className="text-green-700">Reactivate</button>}
+                      {license.status === 'Disabled' && <button type="button" onClick={() => runAction(license, 'reactivate')} className="text-green-700">Enable</button>}
                       {!['Deleted', 'Revoked'].includes(license.status) && <button type="button" onClick={() => runAction(license, 'revoke')} className="text-orange-700">Revoke</button>}
                       {license.status !== 'Deleted' && <button type="button" onClick={() => runAction(license, 'regenerate')} className="text-blue-700">Regenerate</button>}
                       {license.status !== 'Deleted' && <button type="button" onClick={() => runAction(license, 'delete')} className="text-red-700">Delete</button>}
@@ -174,6 +191,13 @@ export default function GlobalLicenseManagement() {
         </table>
         {!licenses.length && <p className="p-8 text-center text-gray-500">No Global Licenses generated.</p>}
       </div>
+      {pagination.totalPages > 1 && (
+        <div className="flex items-center justify-end gap-3 text-sm">
+          <button type="button" disabled={page <= 1} onClick={() => setPage((current) => Math.max(1, current - 1))} className="rounded border px-3 py-1 disabled:opacity-50">Previous</button>
+          <span>Page {pagination.page} of {pagination.totalPages}</span>
+          <button type="button" disabled={page >= pagination.totalPages} onClick={() => setPage((current) => current + 1)} className="rounded border px-3 py-1 disabled:opacity-50">Next</button>
+        </div>
+      )}
     </section>
   );
 }

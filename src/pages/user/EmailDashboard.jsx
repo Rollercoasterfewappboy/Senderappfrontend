@@ -4,6 +4,7 @@ import toast from 'react-hot-toast';
 import EmailCompose from './EmailCompose';
 import EmailSettings from './EmailSettings';
 import { getPublicIP } from '../../utils/ipHelper';
+import { getRuntimeSocketUrl } from '../../utils/backendConfig';
 import { io as ioClient } from 'socket.io-client';
 
 // ============================================================
@@ -186,13 +187,7 @@ export default function EmailDashboard() {
         if (disposed) return;
         const userId = profileRes.data?.user?.id || profileRes.data?.user?._id;
         if (!userId) return;
-        let backendOrigin = '';
-        if (axios.defaults.baseURL) {
-          backendOrigin = axios.defaults.baseURL.replace(/\/api$/, '');
-        }
-        if (!backendOrigin || backendOrigin === 'null') {
-          backendOrigin = window.location.origin || undefined;
-        }
+        const backendOrigin = getRuntimeSocketUrl();
 
         socket = ioClient(backendOrigin || undefined, {
           auth: { token: localStorage.getItem('token') || localStorage.getItem('globalAdminToken') },

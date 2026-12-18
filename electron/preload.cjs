@@ -14,6 +14,11 @@ contextBridge.exposeInMainWorld('electronAPI', {
    * Get the backend status object
    */
   backendStatus: () => ipcRenderer.invoke('backend-status'),
+  getCentralSessionInstallationId: () => ipcRenderer.invoke('session-get-installation-id'),
+  storeCentralSession: (payload) => ipcRenderer.invoke('session-store', payload),
+  loadCentralSession: () => ipcRenderer.invoke('session-load'),
+  clearCentralSession: () => ipcRenderer.invoke('session-clear'),
+  centralAuthRequest: (payload) => ipcRenderer.invoke('central-auth-request', payload),
 
   /**
    * Get the backend port

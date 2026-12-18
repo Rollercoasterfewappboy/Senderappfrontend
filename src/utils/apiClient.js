@@ -1,6 +1,5 @@
 import axios from 'axios';
-import { API_URL, PRODUCTION_API_URL } from './backendConfig';
-const CONFIGURED_API_URL = (import.meta.env.VITE_API_URL || PRODUCTION_API_URL).replace(/\/+$/, '');
+import { API_URL, getRuntimeApiUrl, isElectronRuntime } from './backendConfig';
 
 const normalizeHost = (url) => {
   if (!url) return '';
@@ -8,15 +7,8 @@ const normalizeHost = (url) => {
 };
 
 const getLocalBackendHost = () => {
-  if (typeof window !== 'undefined' && (window.electronAPI || window.location.protocol === 'file:')) {
-    return API_URL;
-  }
-
-  if (import.meta.env.DEV) {
-    return '';
-  }
-
-  return CONFIGURED_API_URL;
+  if (isElectronRuntime() || (typeof window !== 'undefined' && window.location.protocol === 'file:')) return API_URL;
+  return getRuntimeApiUrl();
 };
 
 export function getBackendHost() {

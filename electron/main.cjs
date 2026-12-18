@@ -1,4 +1,4 @@
-const { app, BrowserWindow, Menu, ipcMain, session, dialog } = require('electron');
+const { app, BrowserWindow, Menu, ipcMain, session, dialog, safeStorage } = require('electron');
 const { pathToFileURL } = require('url');
 const { randomUUID } = require('crypto');
 const path = require('path');
@@ -9,9 +9,7 @@ const os = require('os');
 const isPackaged = app.isPackaged;
 const isDev =
   process.env.NODE_ENV === 'development' ||
-  process.env.ELECTRON_IS_DEV === '1' ||
-  process.defaultApp ||
-  (!isPackaged && process.env.NODE_ENV !== 'production');
+  process.env.ELECTRON_IS_DEV === '1';
 const preferredDevPorts = [
   Number(process.env.VITE_PORT || 5173),
   5173,
@@ -60,6 +58,9 @@ let mainWindow;
 let backendProcess;
 let backendURL;
 const backendPort = 5000;
+const centralAuthURL = 'https://senderappbackend.onrender.com';
+const electronCredentialPath = () => path.join(app.getPath('userData'), 'inboxguaranteed-session.enc');
+const electronInstallationPath = () => path.join(app.getPath('userData'), 'inboxguaranteed-installation-id');
 let backendReady = false;
 let backendOwned = false;
 let backendError = null;
@@ -109,6 +110,13 @@ async function startBackend(origin = 'null') {
   try {
     frontendOrigin = origin || 'null';
     backendURL = `http://127.0.0.1:${backendPort}`;
+    if (process.env.INBOXGUARANTEED_SERVICES_STARTED === '1') {
+      backendReady = false;
+      await waitForBackend(backendURL, 200, 300);
+      backendReady = true;
+      console.log('[Backend] External local development services confirmed ready');
+      return true;
+    }
     backendReady = false;
     backendError = null;
 
@@ -161,6 +169,7 @@ async function startBackend(origin = 'null') {
           HOST: '127.0.0.1',
           FRONTEND_URL: frontendOrigin,
           CLIENT_URL: frontendOrigin,
+          CENTRAL_AUTH_VALIDATE_URL: `${centralAuthURL}/api/auth/session/validate`,
         },
       });
       backendOwned = true;
@@ -179,6 +188,17 @@ async function startBackend(origin = 'null') {
       process.env.HOST = '127.0.0.1';
       process.env.FRONTEND_URL = frontendOrigin;
       process.env.CLIENT_URL = frontendOrigin;
+      process.env.CENTRAL_AUTH_VALIDATE_URL = `${centralAuthURL}/api/auth/session/validate`;
+
+      const externalBackendEnv = path.join(app.getPath('userData'), 'inboxguaranteed-backend.env');
+      if (fs.existsSync(externalBackendEnv)) {
+        try {
+          const dotenv = require(path.join(backendPath, 'node_modules', 'dotenv'));
+          dotenv.config({ path: externalBackendEnv, override: false });
+        } catch (envError) {
+          throw new Error(`Unable to load packaged backend environment: ${envError.message || envError}`);
+        }
+      }
 
       const backendModule = require(serverFile);
       backendProcess = { inProcess: true, stopServer: backendModule.stopServer };
@@ -305,7 +325,7 @@ async function resolveDevServerUrl() {
 /**
  * Create the main application window
  */
-async function createWindow(resolvedDevUrl = null) {
+async function createWindow(resolvedDevUrl = null, backendAvailable = true) {
   const defaultIconPath = path.join(__dirname, '..', isPackaged ? 'dist' : 'public', 'icon.png');
   const iconPath = fs.existsSync(defaultIconPath)
     ? defaultIconPath
@@ -363,13 +383,17 @@ async function createWindow(resolvedDevUrl = null) {
       if (devUrl) {
         startURL = devUrl;
       } else {
-        console.warn('[Window] Dev server not available, falling back to production bundle');
-        startURL = productionIndex;
+        console.error('[Window] Local frontend development server is unavailable.');
+        startURL = 'data:text/html,' + encodeURIComponent('<h1>InboxGuaranteed local frontend unavailable</h1><p>Start the local frontend (npm run dev) and restart Electron. The hosted Vercel frontend will not be loaded.</p>');
       }
     } catch (err) {
-      console.warn('[Window] Dev server probe failed, falling back to production bundle:', err.message || err);
-      startURL = productionIndex;
+      console.error('[Window] Dev server probe failed:', err.message || err);
+      startURL = 'data:text/html,' + encodeURIComponent('<h1>InboxGuaranteed local frontend unavailable</h1><p>Start the local frontend and restart Electron. The hosted Vercel frontend will not be loaded.</p>');
     }
+  }
+
+  if (!backendAvailable) {
+    startURL = 'data:text/html,' + encodeURIComponent('<h1>InboxGuaranteed local backend unavailable</h1><p>The local backend could not start on http://127.0.0.1:5000. Electron will not fall back to the hosted Render backend.</p>');
   }
 
   // Override any incoming restrictive CSP headers so the renderer doesn't get blocked.
@@ -421,6 +445,11 @@ async function createWindow(resolvedDevUrl = null) {
     await mainWindow.loadURL(startURL);
     mainWindow.webContents.openDevTools();
   } else {
+    if (!backendAvailable) {
+      console.error('[Window] Packaged local backend unavailable:', backendError);
+      await mainWindow.loadURL(startURL);
+      return;
+    }
     // Production mode: load from dist folder
     const distIndexPath = productionIndexPath;
     console.log('[Window] Production mode:', {
@@ -515,7 +544,7 @@ app.on('ready', async () => {
 
   const devUrl = isDev ? await resolveDevServerUrl() : null;
   const backendStarted = await startBackend(devUrl || 'null');
-  await createWindow(devUrl);
+  await createWindow(devUrl, backendStarted);
 
   if (!backendStarted) {
     console.warn('[App] Backend did not start successfully');
@@ -536,7 +565,7 @@ app.on('window-all-closed', () => {
 app.on('activate', async () => {
   if (mainWindow === null) {
     if (!backendReady) await startBackend(frontendOrigin);
-    await createWindow(isDev ? await resolveDevServerUrl() : null);
+    await createWindow(isDev ? await resolveDevServerUrl() : null, backendReady);
   }
 });
 
@@ -828,6 +857,70 @@ ipcMain.handle('verifier-export-close', async (event, payload) => {
 
 ipcMain.handle('get-backend-url', () => {
   return backendURL;
+});
+
+ipcMain.handle('session-get-installation-id', () => {
+  try {
+    if (fs.existsSync(electronInstallationPath())) {
+      const existing = fs.readFileSync(electronInstallationPath(), 'utf8').trim();
+      if (existing) return existing;
+    }
+    const installationId = randomUUID();
+    fs.writeFileSync(electronInstallationPath(), installationId, { encoding: 'utf8', mode: 0o600 });
+    return installationId;
+  } catch (error) {
+    throw new Error(`Unable to persist Electron installation ID: ${error.message || error}`);
+  }
+});
+
+ipcMain.handle('session-store', (event, payload) => {
+  if (!payload?.token || !payload?.sessionId) throw new Error('Incomplete Electron session credentials.');
+  if (!safeStorage.isEncryptionAvailable()) throw new Error('Secure credential storage is unavailable.');
+  const encrypted = safeStorage.encryptString(JSON.stringify(payload));
+  fs.writeFileSync(electronCredentialPath(), encrypted);
+  return { success: true };
+});
+
+ipcMain.handle('session-load', () => {
+  if (!fs.existsSync(electronCredentialPath()) || !safeStorage.isEncryptionAvailable()) return null;
+  const decrypted = safeStorage.decryptString(fs.readFileSync(electronCredentialPath()));
+  return JSON.parse(decrypted);
+});
+
+ipcMain.handle('session-clear', () => {
+  fs.rmSync(electronCredentialPath(), { force: true });
+  return { success: true };
+});
+
+ipcMain.handle('central-auth-request', async (event, payload) => {
+  if (!mainWindow || event.sender !== mainWindow.webContents) {
+    throw new Error('Untrusted window cannot use central authentication.');
+  }
+  const pathName = String(payload?.path || '');
+  if (!/^\/api\/auth\/session\/(login|validate|heartbeat|logout)$/.test(pathName)) {
+    throw new Error('Invalid central authentication endpoint.');
+  }
+  const requestUrl = new URL(pathName, centralAuthURL);
+  const client = requestUrl.protocol === 'https:' ? https : http;
+  return new Promise((resolve, reject) => {
+    const request = client.request(requestUrl, {
+      method: payload.method || 'POST',
+      headers: payload.headers || { 'Content-Type': 'application/json' },
+    }, (response) => {
+      let body = '';
+      response.setEncoding('utf8');
+      response.on('data', (chunk) => { body += chunk; });
+      response.on('end', () => resolve({
+        ok: response.statusCode >= 200 && response.statusCode < 300,
+        status: response.statusCode,
+        body,
+      }));
+    });
+    request.setTimeout(30000, () => request.destroy(new Error('Central authentication request timed out.')));
+    request.on('error', reject);
+    if (payload.body) request.write(payload.body);
+    request.end();
+  });
 });
 
 ipcMain.handle('backend-status', () => {

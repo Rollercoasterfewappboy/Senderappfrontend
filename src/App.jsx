@@ -27,6 +27,7 @@ import ProtectedRoute from './components/common/ProtectedRoute'
 import LoadingSpinner from './components/common/LoadingSpinner'
 import toast from 'react-hot-toast'
 import AdBanner from './components/common/AdBanner'
+import { CENTRAL_AUTH_URL, isElectronRuntime } from './utils/backendConfig'
 
 // Electron configuration
 import { getAxiosConfig } from './utils/electronConfig'
@@ -65,6 +66,43 @@ axios.interceptors.response.use(
 function App() {
   const [user, setUser] = useState(null)
   const [loading, setLoading] = useState(true)
+  useEffect(() => {
+    if (!isElectronRuntime()) {
+      if (!localStorage.getItem('token')) return undefined;
+      const interval = window.setInterval(async () => {
+        try {
+          const heartbeat = await axios.post('/api/auth/session/heartbeat', { sessionId: localStorage.getItem('sessionId') });
+          if (heartbeat.data?.token) {
+            localStorage.setItem('token', heartbeat.data.token);
+            axios.defaults.headers.common['Authorization'] = `Bearer ${heartbeat.data.token}`;
+          }
+        } catch {}
+      }, 2 * 60 * 1000);
+      return () => window.clearInterval(interval);
+    }
+    const interval = window.setInterval(async () => {
+      try {
+        const stored = await window.electronAPI?.loadCentralSession?.();
+        if (!stored?.token || !stored?.sessionId) return;
+        const heartbeat = await fetch(`${CENTRAL_AUTH_URL}/api/auth/session/heartbeat`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${stored.token}` },
+          body: JSON.stringify({ sessionId: stored.sessionId }),
+        });
+        if (heartbeat.ok) {
+          const refreshed = await heartbeat.json();
+          if (refreshed.token) {
+            await window.electronAPI.storeCentralSession({
+              ...stored,
+              token: refreshed.token,
+            });
+            localStorage.setItem('token', refreshed.token);
+          }
+        }
+      } catch {}
+    }, 2 * 60 * 1000);
+    return () => window.clearInterval(interval);
+  }, []);
   const [isGlobalAdmin, setIsGlobalAdmin] = useState(false)
   const location = useLocation()
 
@@ -86,7 +124,27 @@ function App() {
   const checkAuthStatus = async () => {
     try {
       const globalAdminToken = localStorage.getItem('globalAdminToken')
-      const userToken = localStorage.getItem('token')
+      let userToken = localStorage.getItem('token')
+
+      if (isElectronRuntime() && !userToken && window.electronAPI?.loadCentralSession) {
+        const stored = await window.electronAPI.loadCentralSession();
+        if (stored?.token && stored?.sessionId) {
+          const validation = await fetch(`${CENTRAL_AUTH_URL}/api/auth/session/validate`, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${stored.token}`,
+            },
+            body: JSON.stringify({ sessionId: stored.sessionId }),
+          });
+          if (validation.ok) {
+            userToken = stored.token;
+            localStorage.setItem('token', stored.token);
+          } else {
+            await window.electronAPI.clearCentralSession();
+          }
+        }
+      }
 
       if (globalAdminToken) {
         axios.defaults.headers.common['Authorization'] = `Bearer ${globalAdminToken}`
@@ -130,7 +188,35 @@ function App() {
     axios.defaults.headers.common['Authorization'] = `Bearer ${token}`
   }
 
-  const logout = () => {
+  const logout = async () => {
+    if (isElectronRuntime()) {
+      const stored = await window.electronAPI?.loadCentralSession?.();
+      if (stored?.token && stored?.sessionId) {
+        const response = await fetch(`${CENTRAL_AUTH_URL}/api/auth/session/logout`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${stored.token}`,
+          },
+          body: JSON.stringify({ sessionId: stored.sessionId }),
+        });
+        if (!response.ok) {
+          toast.error('Unable to confirm logout with the central session authority. Please try again.');
+          return;
+        }
+        await window.electronAPI.clearCentralSession();
+      }
+    } else {
+      const token = localStorage.getItem('token');
+      if (token) {
+        try {
+          await axios.post('/api/auth/session/logout', {});
+        } catch (error) {
+          toast.error('Unable to confirm logout. Please try again.');
+          return;
+        }
+      }
+    }
     setUser(null)
     setIsGlobalAdmin(false)
     localStorage.removeItem('token')

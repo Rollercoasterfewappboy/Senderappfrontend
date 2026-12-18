@@ -24,6 +24,7 @@ module.exports = {
         '!uploads/**',
         '!node_modules/.bin/**',
         '!node_modules/.package-lock.json',
+        '!node_modules/**/.bin/**',
         '!node_modules/**/test/**',
         '!node_modules/**/tests/**',
         '!node_modules/**/examples/**',

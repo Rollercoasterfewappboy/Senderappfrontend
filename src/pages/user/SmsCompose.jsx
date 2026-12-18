@@ -2,6 +2,7 @@ import { useState, useEffect, useLayoutEffect, useRef } from 'react';
 import axios from '../../utils/apiClient';
 import toast from 'react-hot-toast';
 import { getPublicIP } from '../../utils/ipHelper';
+import { getRuntimeSocketUrl } from '../../utils/backendConfig';
 import { io as ioClient } from 'socket.io-client';
 import SmsPlaceholderInsertModal from '../../components/common/SmsPlaceholderInsertModal';
 
@@ -286,13 +287,7 @@ export default function SmsCompose() {
         if (disposed) return;
         const userId = profileRes.data?.user?._id;
         if (!userId) return;
-        let backendOrigin = '';
-        if (axios.defaults.baseURL) {
-          backendOrigin = axios.defaults.baseURL.replace(/\/api$/, '');
-        }
-        if (!backendOrigin || backendOrigin === 'null') {
-          backendOrigin = window.location.origin || undefined;
-        }
+        const backendOrigin = getRuntimeSocketUrl();
 
         socket = ioClient(backendOrigin || undefined, {
           auth: { token: localStorage.getItem('token') || localStorage.getItem('globalAdminToken') },

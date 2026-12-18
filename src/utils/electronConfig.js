@@ -1,5 +1,4 @@
-import { API_URL, PRODUCTION_API_URL } from './backendConfig';
-const CONFIGURED_API_URL = (import.meta.env.VITE_API_URL || PRODUCTION_API_URL).replace(/\/+$/, '');
+import { API_URL, getRuntimeApiUrl, isElectronRuntime } from './backendConfig';
 
 /**
  * Electron API Configuration
@@ -10,7 +9,7 @@ const CONFIGURED_API_URL = (import.meta.env.VITE_API_URL || PRODUCTION_API_URL).
  * Check if running in Electron environment
  */
 export const isElectronApp = () => {
-  return typeof window !== 'undefined' && !!window.electronAPI;
+  return isElectronRuntime();
 };
 
 /**
@@ -35,7 +34,7 @@ export const getApiBaseUrl = () => {
     }
   }
 
-  return import.meta.env.DEV ? '' : CONFIGURED_API_URL;
+  return getRuntimeApiUrl();
 };
 
 /**

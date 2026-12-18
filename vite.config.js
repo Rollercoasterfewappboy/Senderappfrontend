@@ -2,7 +2,6 @@ import { defineConfig } from 'vite'
 import react from '@vitejs/plugin-react'
 import { fileURLToPath } from 'url'
 import { loadEnv } from 'vite'
-import { PRODUCTION_API_URL } from './src/utils/backendConfig.js'
 
 const __dirname = fileURLToPath(new URL('.', import.meta.url))
 const DEV_SERVER_HOST = process.env.VITE_HOST || '127.0.0.1';
@@ -10,7 +9,7 @@ const DEV_SERVER_PORT = Number(process.env.VITE_PORT || 5173);
 
 export default defineConfig(({ mode }) => {
   const env = loadEnv(mode, __dirname, 'VITE_');
-  const devTarget = (env.VITE_API_URL || PRODUCTION_API_URL).replace(/\/+$/, '');
+  const devTarget = (env.VITE_DEV_API_URL || 'http://127.0.0.1:5000').replace(/\/+$/, '');
   const proxyOptions = {
     target: devTarget,
     changeOrigin: true,
