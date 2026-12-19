@@ -47,6 +47,8 @@ function shouldCopyBackendSource(sourcePath) {
 
   if (segments.some((segment) => excludedDirectories.has(segment))) return false;
   if (['.env', '.env.example', '.gitignore', '.pkgignore'].includes(fileName)) return false;
+  if (fileName.endsWith('.map') || fileName.endsWith('.ts') || fileName.endsWith('.flow')) return false;
+  if (/^(readme|changelog|license)(\.|$)/i.test(fileName)) return false;
   if (fileName.endsWith('.log') || /\.(md|markdown)$/i.test(fileName)) return false;
   if (
     segments.length === 1 &&

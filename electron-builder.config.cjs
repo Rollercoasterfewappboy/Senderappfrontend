@@ -8,6 +8,7 @@ if (!backendStage) {
 
 module.exports = {
   ...packageJson.build,
+  artifactName: '${productName}-${version}-${arch}.${ext}',
   directories: {
     ...packageJson.build.directories,
     output: 'release-optimized',
@@ -31,6 +32,12 @@ module.exports = {
         '!node_modules/**/docs/**',
         '!node_modules/**/*.md',
         '!node_modules/**/*.markdown',
+        '!**/*.map',
+        '!**/*.ts',
+        '!**/*.flow',
+        '!**/__snapshots__/**',
+        '!**/CHANGELOG*',
+        '!**/README*',
       ],
     },
   ],

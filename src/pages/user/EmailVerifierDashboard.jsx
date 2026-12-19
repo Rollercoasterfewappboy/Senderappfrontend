@@ -98,8 +98,8 @@ export default function EmailVerifierDashboard() {
   const [pagination, setPagination] = useState({ page: 1, totalPages: 0, total: 0 });
   const [paste, setPaste] = useState('');
   const [singleEmail, setSingleEmail] = useState('');
-  const [concurrency, setConcurrency] = useState(2);
-  const [delayMs, setDelayMs] = useState(250);
+  const [concurrency, setConcurrency] = useState(5);
+  const [delayMs, setDelayMs] = useState(0);
   const [maxRetryAttempts, setMaxRetryAttempts] = useState(3);
   const [retryDelayMs, setRetryDelayMs] = useState(500);
   const [requestRetryAttempts, setRequestRetryAttempts] = useState(3);
@@ -278,7 +278,7 @@ export default function EmailVerifierDashboard() {
       } finally {
         polling = false;
       }
-    }, 1200);
+    }, 2500);
     return () => {
       stopped = true;
       clearInterval(timer);

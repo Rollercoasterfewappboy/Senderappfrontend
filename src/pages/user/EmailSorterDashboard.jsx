@@ -237,7 +237,7 @@ export default function EmailSorterDashboard() {
       } finally {
         polling = false;
       }
-    }, 1200);
+    }, 2500);
     return () => {
       stopped = true;
       clearInterval(timer);

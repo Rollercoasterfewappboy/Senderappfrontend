@@ -2,7 +2,7 @@ import EmailDashboard from './pages/user/EmailDashboard';
 import SmsDashboard from './pages/user/SmsDashboard';
 
 import { Routes, Route, Navigate, useLocation } from 'react-router-dom'
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useRef } from 'react'
 import axios from './utils/apiClient'
 import AuthLayout from './components/layouts/AuthLayout'
 import DashboardLayout from './components/layouts/DashboardLayout'
@@ -56,7 +56,11 @@ axios.interceptors.response.use(
         localStorage.removeItem('globalAdminToken')
         delete axios.defaults.headers.common['Authorization']
         toast.error('Session expired. Please login again.')
-        window.location.href = '/login'
+        if (isElectronRuntime()) {
+          window.location.hash = '#/login'
+        } else {
+          window.location.assign('/login')
+        }
       }
     }
     return Promise.reject(error)
@@ -66,6 +70,7 @@ axios.interceptors.response.use(
 function App() {
   const [user, setUser] = useState(null)
   const [loading, setLoading] = useState(true)
+  const appInitializationRef = useRef(false)
   useEffect(() => {
     if (!isElectronRuntime()) {
       if (!localStorage.getItem('token')) return undefined;
@@ -107,6 +112,8 @@ function App() {
   const location = useLocation()
 
   useEffect(() => {
+    if (appInitializationRef.current) return;
+    appInitializationRef.current = true;
     initializeApp()
   }, [])
 
