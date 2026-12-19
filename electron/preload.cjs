@@ -14,6 +14,9 @@ contextBridge.exposeInMainWorld('electronAPI', {
    * Get the backend status object
    */
   backendStatus: () => ipcRenderer.invoke('backend-status'),
+  retryBackend: () => ipcRenderer.invoke('backend-retry'),
+  configureBackend: () => ipcRenderer.invoke('backend-configure'),
+  provisionBackend: () => ipcRenderer.invoke('provision-backend'),
   getCentralSessionInstallationId: () => ipcRenderer.invoke('session-get-installation-id'),
   storeCentralSession: (payload) => ipcRenderer.invoke('session-store', payload),
   loadCentralSession: () => ipcRenderer.invoke('session-load'),
@@ -81,6 +84,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
 
 contextBridge.exposeInMainWorld('electronUtils', {
   isElectron: true,
+  isPackaged: process.env.INBOXGUARANTEED_PACKAGED === '1',
   platform: process.platform,
   isWin32: process.platform === 'win32',
   isDarwin: process.platform === 'darwin',

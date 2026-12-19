@@ -7,6 +7,7 @@ const { spawn } = require('child_process');
 const net = require('net');
 const os = require('os');
 const isPackaged = app.isPackaged;
+if (isPackaged) process.env.INBOXGUARANTEED_PACKAGED = '1';
 const isDev =
   process.env.NODE_ENV === 'development' ||
   process.env.ELECTRON_IS_DEV === '1';
@@ -19,6 +20,16 @@ const preferredDevPorts = [
   5500,
 ].filter((value, index, array) => Number.isInteger(value) && array.indexOf(value) === index);
 const devHost = process.env.VITE_HOST || '127.0.0.1';
+
+for (const stream of [process.stdout, process.stderr]) {
+  if (stream && typeof stream.on === 'function') {
+    stream.on('error', (error) => {
+      if (error?.code !== 'EPIPE') {
+        try { fs.appendFileSync(path.join(os.tmpdir(), 'inboxguaranteed-stream-error.log'), `${error?.stack || error}\n`); } catch {}
+      }
+    });
+  }
+}
 
 // Production `dist/index.html` is always located one level up from the electron folder.
 // In packaged mode this resolves to `app.asar/dist/index.html`.
@@ -61,6 +72,7 @@ const backendPort = 5000;
 const centralAuthURL = 'https://senderappbackend.onrender.com';
 const electronCredentialPath = () => path.join(app.getPath('userData'), 'inboxguaranteed-session.enc');
 const electronInstallationPath = () => path.join(app.getPath('userData'), 'inboxguaranteed-installation-id');
+const backendConfigPath = () => path.join(app.getPath('userData'), 'inboxguaranteed-backend.env.enc');
 let backendReady = false;
 let backendOwned = false;
 let backendError = null;
@@ -189,12 +201,18 @@ async function startBackend(origin = 'null') {
       process.env.FRONTEND_URL = frontendOrigin;
       process.env.CLIENT_URL = frontendOrigin;
       process.env.CENTRAL_AUTH_VALIDATE_URL = `${centralAuthURL}/api/auth/session/validate`;
+      process.env.ELECTRON_IS_PACKAGED = '1';
+      process.env.INBOXGUARANTEED_PACKAGED = '1';
 
-      const externalBackendEnv = path.join(app.getPath('userData'), 'inboxguaranteed-backend.env');
-      if (fs.existsSync(externalBackendEnv)) {
+      const encryptedBackendConfig = backendConfigPath();
+      if (fs.existsSync(encryptedBackendConfig)) {
         try {
           const dotenv = require(path.join(backendPath, 'node_modules', 'dotenv'));
-          dotenv.config({ path: externalBackendEnv, override: false });
+          const decrypted = safeStorage.decryptString(fs.readFileSync(encryptedBackendConfig));
+          const parsed = dotenv.parse(decrypted);
+          for (const [key, value] of Object.entries(parsed)) {
+            if (!process.env[key]) process.env[key] = value;
+          }
         } catch (envError) {
           throw new Error(`Unable to load packaged backend environment: ${envError.message || envError}`);
         }
@@ -447,7 +465,7 @@ async function createWindow(resolvedDevUrl = null, backendAvailable = true) {
   } else {
     if (!backendAvailable) {
       console.error('[Window] Packaged local backend unavailable:', backendError);
-      await mainWindow.loadURL(startURL);
+      await mainWindow.loadFile(path.join(__dirname, 'backend-error.html'));
       return;
     }
     // Production mode: load from dist folder
@@ -892,12 +910,53 @@ ipcMain.handle('session-clear', () => {
   return { success: true };
 });
 
+async function provisionBackendFromCentralSession() {
+  if (!fs.existsSync(electronCredentialPath()) || !safeStorage.isEncryptionAvailable()) {
+    throw new Error('A valid centralized Electron session is required before local backend configuration can be provisioned.');
+  }
+  const stored = JSON.parse(safeStorage.decryptString(fs.readFileSync(electronCredentialPath())));
+  if (!stored?.token || !stored?.sessionId) {
+    throw new Error('The centralized Electron session is incomplete.');
+  }
+  const response = await fetch(`${centralAuthURL}/api/auth/session/config`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${stored.token}`,
+    },
+    body: JSON.stringify({ sessionId: stored.sessionId }),
+  });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    throw new Error(data.message || 'Unable to provision the local backend configuration.');
+  }
+  const config = data.config || {};
+  if (!config.MONGODB_URI || !config.JWT_SECRET) {
+    throw new Error('The central authentication service did not return complete local backend configuration.');
+  }
+  const content = [
+    `MONGODB_URI=${JSON.stringify(config.MONGODB_URI)}`,
+    `JWT_SECRET=${JSON.stringify(config.JWT_SECRET)}`,
+  ].join('\n');
+  fs.writeFileSync(backendConfigPath(), safeStorage.encryptString(content));
+  const started = await startBackend(frontendOrigin);
+  if (!started) throw new Error(backendError || 'The local backend could not start.');
+  return { success: true };
+}
+
+ipcMain.handle('provision-backend', async (event) => {
+  if (!mainWindow || event.sender !== mainWindow.webContents) {
+    throw new Error('Untrusted window cannot provision the local backend.');
+  }
+  return provisionBackendFromCentralSession();
+});
+
 ipcMain.handle('central-auth-request', async (event, payload) => {
   if (!mainWindow || event.sender !== mainWindow.webContents) {
     throw new Error('Untrusted window cannot use central authentication.');
   }
   const pathName = String(payload?.path || '');
-  if (!/^\/api\/auth\/session\/(login|validate|heartbeat|logout)$/.test(pathName)) {
+  if (!/^\/api\/auth\/session\/(login|validate|heartbeat|logout|config)$/.test(pathName)) {
     throw new Error('Invalid central authentication endpoint.');
   }
   const requestUrl = new URL(pathName, centralAuthURL);
@@ -932,6 +991,58 @@ ipcMain.handle('backend-status', () => {
     owned: backendOwned,
     error: backendError,
   };
+});
+
+ipcMain.handle('backend-retry', async () => {
+  if (!mainWindow || mainWindow.isDestroyed()) return { success: false, error: 'Application window is unavailable.' };
+  if (isPackaged) {
+    try {
+      await provisionBackendFromCentralSession();
+      await mainWindow.loadFile(productionIndexPath);
+      return { success: true };
+    } catch (error) {
+      return { success: false, error: error.message || 'The local backend could not be provisioned.' };
+    }
+  }
+  const started = await startBackend(frontendOrigin);
+  if (!started) return { success: false, error: backendError || 'The local backend could not start.' };
+  if (isDev) {
+    const devUrl = await resolveDevServerUrl();
+    if (!devUrl) return { success: false, error: 'The local frontend development server is unavailable.' };
+    await mainWindow.loadURL(devUrl);
+  } else {
+    await mainWindow.loadFile(productionIndexPath);
+  }
+  return { success: true };
+});
+
+ipcMain.handle('backend-configure', async (event) => {
+  if (!mainWindow || event.sender !== mainWindow.webContents) {
+    throw new Error('Untrusted window cannot configure the backend.');
+  }
+  const result = await dialog.showOpenDialog(mainWindow, {
+    properties: ['openFile'],
+    title: 'Choose the InboxGuaranteed backend environment file',
+    filters: [{ name: 'Environment file', extensions: ['env'] }, { name: 'All files', extensions: ['*'] }],
+  });
+  if (result.canceled || !result.filePaths[0]) return { cancelled: true };
+  const sourcePath = result.filePaths[0];
+  const content = await fs.promises.readFile(sourcePath, 'utf8');
+  const keys = new Set();
+  for (const line of content.split(/\r?\n/)) {
+    const match = line.match(/^([A-Z_][A-Z0-9_]*)\s*=?/i);
+    if (match) keys.add(match[1]);
+  }
+  const required = ['MONGODB_URI', 'JWT_SECRET'];
+  const missing = required.filter((key) => !keys.has(key));
+  if (missing.length) {
+    throw new Error(`The environment file is missing required settings: ${missing.join(', ')}`);
+  }
+  if (!safeStorage.isEncryptionAvailable()) {
+    throw new Error('Secure backend configuration storage is unavailable.');
+  }
+  await fs.promises.writeFile(backendConfigPath(), safeStorage.encryptString(content));
+  return { cancelled: false, success: true };
 });
 
 ipcMain.handle('get-port', () => {

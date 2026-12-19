@@ -3,7 +3,7 @@ import {
   FiEye, FiEyeOff, FiMail, FiLock, FiSearch
 } from 'react-icons/fi'
 import axios from '../../utils/apiClient'
-import { CENTRAL_AUTH_URL, isElectronRuntime } from '../../utils/backendConfig'
+import { API_URL, CENTRAL_AUTH_URL, isElectronRuntime } from '../../utils/backendConfig'
 import toast from 'react-hot-toast'
 
 export default function Login({ onLogin }) {
@@ -62,6 +62,9 @@ export default function Login({ onLogin }) {
           expiresAt: data.expiresAt,
           user: data.user,
         });
+        const provisioned = await window.electronAPI.provisionBackend();
+        if (!provisioned?.success) throw new Error('Unable to provision the local backend.');
+        axios.defaults.baseURL = API_URL;
         response = { data };
       } else {
         response = await axios.post('/api/auth/login', {

@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>InboxGuaranteed backend unavailable</title>
+  <style>
+    body { font-family: Arial, sans-serif; background: #f8fafc; color: #172033; margin: 0; padding: 48px; }
+    main { max-width: 720px; margin: 0 auto; background: #fff; border: 1px solid #d8dee8; border-radius: 12px; padding: 32px; box-shadow: 0 8px 24px rgba(15,23,42,.08); }
+    h1 { margin-top: 0; }
+    pre { white-space: pre-wrap; background: #f1f5f9; padding: 16px; border-radius: 8px; }
+    button { border: 0; border-radius: 8px; padding: 12px 18px; margin-right: 10px; cursor: pointer; font-weight: 600; }
+    #retry { background: #1d4ed8; color: #fff; }
+    #configure { background: #e2e8f0; color: #0f172a; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>InboxGuaranteed local backend unavailable</h1>
+    <p>The installed application could not start its local backend on <strong>127.0.0.1:5000</strong>.</p>
+    <pre id="details">Loading backend status...</pre>
+    <button id="retry" type="button">Retry backend</button>
+    <button id="configure" type="button">Choose backend environment file</button>
+  </main>
+  <script>
+    const details = document.getElementById('details');
+    const retry = document.getElementById('retry');
+    const configure = document.getElementById('configure');
+    async function refreshStatus() {
+      try {
+        const status = await window.electronAPI.backendStatus();
+        details.textContent = status.error || 'No additional backend error was reported.';
+      } catch (error) {
+        details.textContent = error.message || 'Unable to read backend status.';
+      }
+    }
+    retry.addEventListener('click', async () => {
+      retry.disabled = true;
+      details.textContent = 'Retrying local backend...';
+      const result = await window.electronAPI.retryBackend();
+      if (!result.success) {
+        details.textContent = result.error || 'The local backend could not start.';
+        retry.disabled = false;
+      }
+    });
+    configure.addEventListener('click', async () => {
+      configure.disabled = true;
+      details.textContent = 'Selecting backend environment file...';
+      try {
+        const selected = await window.electronAPI.configureBackend();
+        if (selected.cancelled) {
+          details.textContent = 'Configuration selection was cancelled.';
+        } else {
+          details.textContent = 'Environment file saved. Retrying backend...';
+          const result = await window.electronAPI.retryBackend();
+          if (!result.success) details.textContent = result.error || 'The local backend could not start.';
+        }
+      } catch (error) {
+        details.textContent = error.message || 'Unable to configure the backend.';
+      } finally {
+        configure.disabled = false;
+      }
+    });
+    refreshStatus();
+  </script>
+</body>
+</html>

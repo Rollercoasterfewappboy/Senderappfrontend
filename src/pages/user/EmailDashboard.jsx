@@ -924,7 +924,9 @@ export default function EmailDashboard() {
       document.body.appendChild(link);
       link.click();
       link.remove();
-      window.setTimeout(() => window.URL.revokeObjectURL(url), 1000);
+      window.setTimeout(() => {
+        if (typeof window.URL.revokeObjectURL === 'function') window.URL.revokeObjectURL(url);
+      }, 1000);
       setFailedRecipientsNotice(`Downloaded ${exportedCount} failed recipient${exportedCount === 1 ? '' : 's'}.`);
     } catch (error) {
       let message = error?.response?.data?.error || error?.message || 'Unable to download failed recipients.';

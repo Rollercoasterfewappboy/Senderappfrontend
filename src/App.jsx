@@ -27,7 +27,34 @@ import ProtectedRoute from './components/common/ProtectedRoute'
 import LoadingSpinner from './components/common/LoadingSpinner'
 import toast from 'react-hot-toast'
 import AdBanner from './components/common/AdBanner'
-import { CENTRAL_AUTH_URL, isElectronRuntime } from './utils/backendConfig'
+import { API_URL, CENTRAL_AUTH_URL, isElectronRuntime } from './utils/backendConfig'
+
+async function requestCentralAuth(path, body, token) {
+  const requestBody = JSON.stringify(body);
+  if (window.location.protocol === 'file:' && window.electronAPI?.centralAuthRequest) {
+    const response = await window.electronAPI.centralAuthRequest({
+      path,
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      },
+      body: requestBody,
+    });
+    return {
+      ok: response.ok,
+      json: async () => JSON.parse(response.body || '{}'),
+    };
+  }
+  return fetch(`${CENTRAL_AUTH_URL}${path}`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    },
+    body: requestBody,
+  });
+}
 
 // Electron configuration
 import { getAxiosConfig } from './utils/electronConfig'
@@ -89,11 +116,11 @@ function App() {
       try {
         const stored = await window.electronAPI?.loadCentralSession?.();
         if (!stored?.token || !stored?.sessionId) return;
-        const heartbeat = await fetch(`${CENTRAL_AUTH_URL}/api/auth/session/heartbeat`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${stored.token}` },
-          body: JSON.stringify({ sessionId: stored.sessionId }),
-        });
+        const heartbeat = await requestCentralAuth(
+          '/api/auth/session/heartbeat',
+          { sessionId: stored.sessionId },
+          stored.token,
+        );
         if (heartbeat.ok) {
           const refreshed = await heartbeat.json();
           if (refreshed.token) {
@@ -136,17 +163,21 @@ function App() {
       if (isElectronRuntime() && !userToken && window.electronAPI?.loadCentralSession) {
         const stored = await window.electronAPI.loadCentralSession();
         if (stored?.token && stored?.sessionId) {
-          const validation = await fetch(`${CENTRAL_AUTH_URL}/api/auth/session/validate`, {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              Authorization: `Bearer ${stored.token}`,
-            },
-            body: JSON.stringify({ sessionId: stored.sessionId }),
-          });
+          const validation = await requestCentralAuth(
+            '/api/auth/session/validate',
+            { sessionId: stored.sessionId },
+            stored.token,
+          );
           if (validation.ok) {
-            userToken = stored.token;
-            localStorage.setItem('token', stored.token);
+            const provisioned = await window.electronAPI.provisionBackend();
+            if (!provisioned?.success) {
+              await window.electronAPI.clearCentralSession();
+              userToken = null;
+            } else {
+              axios.defaults.baseURL = API_URL;
+              userToken = stored.token;
+              localStorage.setItem('token', stored.token);
+            }
           } else {
             await window.electronAPI.clearCentralSession();
           }
@@ -199,14 +230,11 @@ function App() {
     if (isElectronRuntime()) {
       const stored = await window.electronAPI?.loadCentralSession?.();
       if (stored?.token && stored?.sessionId) {
-        const response = await fetch(`${CENTRAL_AUTH_URL}/api/auth/session/logout`, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${stored.token}`,
-          },
-          body: JSON.stringify({ sessionId: stored.sessionId }),
-        });
+        const response = await requestCentralAuth(
+          '/api/auth/session/logout',
+          { sessionId: stored.sessionId },
+          stored.token,
+        );
         if (!response.ok) {
           toast.error('Unable to confirm logout with the central session authority. Please try again.');
           return;

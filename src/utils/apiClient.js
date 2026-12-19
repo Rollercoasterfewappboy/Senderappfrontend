@@ -1,5 +1,11 @@
 import axios from 'axios';
-import { API_URL, getRuntimeApiUrl, isElectronRuntime } from './backendConfig';
+import {
+  API_URL,
+  CENTRAL_AUTH_URL,
+  getRuntimeApiUrl,
+  isElectronRuntime,
+  isPackagedElectronRuntime,
+} from './backendConfig';
 
 const normalizeHost = (url) => {
   if (!url) return '';
@@ -39,18 +45,24 @@ export async function initializeAPI() {
   let backendHost = '';
 
   if (typeof window !== 'undefined' && window.electronAPI) {
+    if (isPackagedElectronRuntime()) {
+      axios.defaults.baseURL = CENTRAL_AUTH_URL;
+      console.log('[API] Packaged Electron uses central authentication API:', CENTRAL_AUTH_URL);
+      return;
+    }
+    const runtimeApiUrl = getRuntimeApiUrl();
     let status;
     for (let attempt = 0; attempt < 200; attempt += 1) {
       status = await window.electronAPI.backendStatus();
-      if (status?.ready && status.url === API_URL) break;
+      if (status?.ready && status.url === runtimeApiUrl) break;
       if (status?.error) throw new Error(status.error);
       await new Promise((resolve) => setTimeout(resolve, 300));
     }
 
-    if (!status?.ready || status.url !== API_URL) {
-      throw new Error('The local backend did not become ready on 127.0.0.1:5000');
+    if (!status?.ready || status.url !== runtimeApiUrl) {
+      throw new Error(`The configured backend did not become ready at ${runtimeApiUrl}`);
     }
-    backendHost = API_URL;
+    backendHost = runtimeApiUrl;
   } else if (import.meta.env.DEV) {
     backendHost = '';
   } else {

@@ -23,7 +23,7 @@ const normalizeHost = (url) => {
 
 export const getApiBaseUrl = () => {
   if (isElectronApp()) {
-    return API_URL;
+    return getRuntimeApiUrl();
   }
 
   if (typeof window !== 'undefined') {

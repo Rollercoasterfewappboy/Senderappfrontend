@@ -8,8 +8,14 @@ export function isElectronRuntime() {
     && Boolean(window.electronAPI || window.electronUtils?.isElectron);
 }
 
+export function isPackagedElectronRuntime() {
+  return isElectronRuntime() && window.electronUtils?.isPackaged === true;
+}
+
 export function getRuntimeApiUrl() {
-  if (isElectronRuntime()) return API_URL;
+  if (isElectronRuntime()) {
+    return isPackagedElectronRuntime() ? PRODUCTION_API_URL : API_URL;
+  }
   if (import.meta.env.DEV) return '';
   return (import.meta.env.VITE_API_URL || PRODUCTION_API_URL).replace(/\/+$/, '');
 }
